@@ -167,17 +167,31 @@ impl GroupQuota {
             .any(|b| b.window == "weekly" && b.is_full())
     }
 
-    /// Return the lightest model identifier for priming this quota group's timer.
+    /// Return the default lightest model identifier for priming this quota group's timer.
     pub fn priming_model(&self) -> Option<&'static str> {
+        self.priming_fallback_models().first().copied()
+    }
+
+    /// Return prioritized fallback model identifiers for priming this quota group's timer
+    /// when dynamic `agy models` discovery is unavailable.
+    pub fn priming_fallback_models(&self) -> &'static [&'static str] {
         let lower = self.name.to_ascii_lowercase();
         if lower.contains("argon") {
-            Some("Gemini 4 Argon (Low)")
+            &["Gemini 4 Argon (Low)", "Gemini 4 Hydrogen (Low)"]
         } else if lower.contains("gemini") {
-            Some("Gemini 3.8 Flash (Low)")
+            &[
+                "Gemini 4 Hydrogen (Low)",
+                "Gemini 4 Hydrogen (Medium)",
+                "Gemini 3.8 Flash (Low)",
+            ]
         } else if lower.contains("claude") || lower.contains("gpt") {
-            Some("GPT-OSS 120B (Medium)")
+            &[
+                "GPT-OSS 120B (Medium)",
+                "Claude Sonnet 5.5 (Low)",
+                "Claude Sonnet 4.5 (Low)",
+            ]
         } else {
-            None
+            &[]
         }
     }
 

@@ -853,12 +853,54 @@ pub fn build_host_env(real_home: Option<&Path>) -> Result<BTreeMap<String, Strin
     Ok(env_map)
 }
 
-pub const ALLOWED_PRIMING_MODELS: [&str; 4] = [
+pub const ALLOWED_PRIMING_MODELS: [&str; 6] = [
+    "Gemini 4 Hydrogen (Low)",
+    "Gemini 4 Hydrogen (Medium)",
     "Gemini 3.8 Flash (Low)",
     "GPT-OSS 120B (Medium)",
     "Claude Sonnet 5.5 (Low)",
     "Gemini 4 Argon (Low)",
 ];
+
+const RECOGNIZED_MODEL_FAMILIES: [&str; 10] = [
+    "gemini", "claude", "gpt", "sonnet", "opus", "haiku", "argon", "neon", "hydrogen", "flash",
+];
+
+/// Validate a priming model name/id strictly against flag injection and control characters.
+pub fn validate_priming_model_name(model_name: &str) -> Result<&str, SecurityError> {
+    let trimmed = model_name.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 3 || bytes.len() > 80 {
+        return Err(SecurityError(format!(
+            "Disallowed priming model length: {model_name}"
+        )));
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(SecurityError(format!(
+            "Disallowed priming model (must start with alphanumeric): {model_name}"
+        )));
+    }
+    for &b in bytes {
+        if !(b.is_ascii_alphanumeric()
+            || matches!(b, b' ' | b'.' | b'_' | b'-' | b'(' | b')' | b'+'))
+        {
+            return Err(SecurityError(format!(
+                "Disallowed character in priming model: {model_name}"
+            )));
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let known_family = ALLOWED_PRIMING_MODELS.contains(&trimmed)
+        || RECOGNIZED_MODEL_FAMILIES
+            .iter()
+            .any(|fam| lower.contains(fam));
+    if !known_family {
+        return Err(SecurityError(format!(
+            "Unrecognized priming model family: {model_name}"
+        )));
+    }
+    Ok(trimmed)
+}
 
 fn wrap_agy_invocation(
     mode: &str,
@@ -959,6 +1001,27 @@ pub fn build_isolated_command(
     wrap_agy_invocation(mode, agy_args, &verified_home, container_name, real_home)
 }
 
+/// Construct verified `(argv, clean_env)` for listing available models via `agy models`.
+pub fn build_isolated_models_command(
+    mode: &str,
+    agy_bin: &Path,
+    home_dir: &Path,
+    container_name: Option<&str>,
+    real_home: Option<&Path>,
+) -> Result<(Vec<String>, BTreeMap<String, String>), SecurityError> {
+    let verified_agy = verify_safe_executable(agy_bin)?;
+    let verified_home = verify_safe_home_dir(home_dir, real_home)?;
+
+    let agy_args = vec![
+        verified_agy.to_string_lossy().into_owned(),
+        "--log-file".to_string(),
+        "/dev/null".to_string(),
+        "models".to_string(),
+    ];
+
+    wrap_agy_invocation(mode, agy_args, &verified_home, container_name, real_home)
+}
+
 /// Construct verified `(argv, clean_env)` for priming a 100% quota bucket with a minimal prompt.
 pub fn build_isolated_prime_command(
     mode: &str,
@@ -968,11 +1031,7 @@ pub fn build_isolated_prime_command(
     model_name: &str,
     real_home: Option<&Path>,
 ) -> Result<(Vec<String>, BTreeMap<String, String>), SecurityError> {
-    if !ALLOWED_PRIMING_MODELS.contains(&model_name) {
-        return Err(SecurityError(format!(
-            "Disallowed priming model: {model_name}"
-        )));
-    }
+    let safe_model = validate_priming_model_name(model_name)?;
     let verified_agy = verify_safe_executable(agy_bin)?;
     let verified_home = verify_safe_home_dir(home_dir, real_home)?;
 
@@ -984,7 +1043,7 @@ pub fn build_isolated_prime_command(
         "25s".to_string(),
         "--disable-slash-commands".to_string(),
         "--model".to_string(),
-        model_name.to_string(),
+        safe_model.to_string(),
         "-p".to_string(),
         "hi".to_string(),
         "--output-format".to_string(),

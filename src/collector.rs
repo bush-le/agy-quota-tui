@@ -20,9 +20,10 @@ use crate::models::{
 };
 use crate::profiles::locate_agy_binary;
 use crate::security::{
-    atomic_write_json, build_isolated_command, build_isolated_prime_command, current_uid,
-    get_safe_cache_dir, get_safe_empty_workspace, kill_process_group, open_verified_sqlite_file,
-    purge_priming_conversation, redact_sensitive_text, safe_read_json, sanitize_terminal_text,
+    atomic_write_json, build_isolated_command, build_isolated_models_command,
+    build_isolated_prime_command, current_uid, get_safe_cache_dir, get_safe_empty_workspace,
+    kill_process_group, open_verified_sqlite_file, purge_priming_conversation,
+    redact_sensitive_text, safe_read_json, sanitize_terminal_text, validate_priming_model_name,
     validate_uuid, verify_safe_home_dir, verify_safe_workspace_dir, MAX_SQLITE_DB_BYTES,
     MAX_SQLITE_WAL_BYTES,
 };
@@ -401,6 +402,137 @@ fn extract_conversation_id_from_stdout(raw_stdout: &str) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+/// Parse `agy models` stdout into validated, deduplicated display model names.
+pub fn parse_agy_models_output(raw_stdout: &str) -> Vec<String> {
+    let mut models = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for raw_line in raw_stdout.lines() {
+        let mut candidate = if let Some((_, rhs)) = raw_line.split_once('\t') {
+            rhs
+        } else if let Some((_, rhs)) = raw_line.rsplit_once("  ") {
+            rhs
+        } else {
+            raw_line
+        };
+        if let Some(last_cr) = candidate.rfind('\r') {
+            candidate = &candidate[last_cr + 1..];
+        }
+        let cleaned = sanitize_terminal_text(candidate, 100);
+        if cleaned.is_empty()
+            || cleaned.starts_with("Fetching")
+            || cleaned.starts_with("Error:")
+        {
+            continue;
+        }
+        if let Ok(valid) = validate_priming_model_name(&cleaned) {
+            let s = valid.to_string();
+            if seen.insert(s.clone()) {
+                models.push(s);
+            }
+        }
+    }
+
+    models
+}
+
+fn query_available_models(
+    profile: &ProfileSpec,
+    agy_bin: &Path,
+    empty_cwd: &Path,
+    real_home: Option<&Path>,
+) -> Vec<String> {
+    let home_path = Path::new(&profile.home_dir);
+    let Ok((argv, clean_env)) = build_isolated_models_command(
+        &profile.mode,
+        agy_bin,
+        home_path,
+        profile.container.as_deref(),
+        real_home,
+    ) else {
+        return Vec::new();
+    };
+
+    match run_bounded_subprocess(&argv, &clean_env, empty_cwd) {
+        Ok((status, stdout_str, _)) if status.success() => parse_agy_models_output(&stdout_str),
+        _ => Vec::new(),
+    }
+}
+
+fn model_matches_group(model_lower: &str, group_lower: &str) -> bool {
+    if group_lower.contains("argon") {
+        return model_lower.contains("argon");
+    }
+    if group_lower.contains("gemini") {
+        return model_lower.contains("gemini")
+            || model_lower.contains("hydrogen")
+            || model_lower.contains("neon")
+            || model_lower.contains("argon");
+    }
+    if group_lower.contains("claude") || group_lower.contains("gpt") {
+        return model_lower.contains("gpt")
+            || model_lower.contains("claude")
+            || model_lower.contains("sonnet")
+            || model_lower.contains("haiku")
+            || model_lower.contains("opus");
+    }
+    false
+}
+
+fn priming_cost_rank(model_name: &str) -> (u8, u8, usize) {
+    let lower = model_name.to_ascii_lowercase();
+    let effort_rank = if lower.contains("(low)") {
+        0
+    } else if lower.contains("(medium)") {
+        1
+    } else if lower.contains("(high)") {
+        2
+    } else if lower.contains("(xhigh)") {
+        3
+    } else {
+        4
+    };
+    let tier_rank = if lower.contains("flash")
+        || lower.contains("haiku")
+        || lower.contains("gpt-oss")
+        || lower.contains("hydrogen")
+        || lower.contains("argon")
+    {
+        0
+    } else if lower.contains("sonnet") || lower.contains("pro") {
+        1
+    } else {
+        2
+    };
+    (effort_rank, tier_rank, model_name.len())
+}
+
+/// Select ordered priming model candidates for an unprimed quota group, preferring
+/// dynamically discovered models from `agy models` and falling back to static defaults.
+pub fn select_priming_candidates_for_group(
+    group: &GroupQuota,
+    available_models: &[String],
+) -> Vec<String> {
+    let group_lower = group.name.to_ascii_lowercase();
+    let mut dynamic: Vec<String> = available_models
+        .iter()
+        .filter(|m| model_matches_group(&m.to_ascii_lowercase(), &group_lower))
+        .cloned()
+        .collect();
+
+    if !dynamic.is_empty() {
+        dynamic.sort_by_key(|m| priming_cost_rank(m));
+        dynamic.dedup();
+        return dynamic;
+    }
+
+    group
+        .priming_fallback_models()
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
 }
 
 fn prime_single_group(
@@ -991,32 +1123,26 @@ pub fn fetch_single_profile(
         return initial;
     }
 
-    let models_to_prime: Vec<&'static str> = initial
+    let groups_to_prime: Vec<&GroupQuota> = initial
         .groups
         .iter()
         .filter(|g| g.needs_priming())
-        .filter_map(|g| g.priming_model())
         .collect();
 
-    if models_to_prime.is_empty() {
+    if groups_to_prime.is_empty() {
         initial.recent_sessions = load_profile_recent_sessions(profile_home, real_home, 10);
         return initial;
     }
 
+    let available_models = query_available_models(profile, agy_bin, empty_cwd, real_home);
     let mut any_primed = false;
-    for model_name in models_to_prime {
-        let mut primed = prime_single_group(profile, agy_bin, empty_cwd, model_name, real_home);
-        if !primed && model_name == "GPT-OSS 120B (Medium)" {
-            primed = prime_single_group(
-                profile,
-                agy_bin,
-                empty_cwd,
-                "Claude Sonnet 5.5 (Low)",
-                real_home,
-            );
-        }
-        if primed {
-            any_primed = true;
+    for group in groups_to_prime {
+        let candidates = select_priming_candidates_for_group(group, &available_models);
+        for model_name in candidates {
+            if prime_single_group(profile, agy_bin, empty_cwd, &model_name, real_home) {
+                any_primed = true;
+                break;
+            }
         }
     }
 
