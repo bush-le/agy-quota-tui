@@ -29,7 +29,7 @@ use crate::security::{
 };
 
 pub const MAX_SUBPROCESS_OUTPUT_BYTES: u64 = 262_144; // 256 KB hard cap
-pub const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(30);
+pub const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(45);
 pub const CACHE_FILENAME: &str = "quota-cache.json";
 
 pub fn parse_iso_timestamp(iso_str: &str) -> Option<f64> {
@@ -1169,7 +1169,8 @@ pub fn compute_recommendations(snapshots: &[AccountSnapshot]) -> Vec<BestAccount
     let mut recs = Vec::with_capacity(2);
 
     for (display_family, keyword) in families {
-        let mut best: Option<((i64, i64, f64), &AccountSnapshot, f64, f64)> = None;
+        type Candidate<'a> = ((i64, i64, f64), &'a AccountSnapshot, f64, f64);
+        let mut best: Option<Candidate<'_>> = None;
         for snap in &healthy {
             let (eff_frac, wk_frac, reset_5h) = snap.effective_group_remaining(keyword);
             let eff_bucket = (eff_frac * 100.0).round() as i64;

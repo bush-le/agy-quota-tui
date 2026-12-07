@@ -190,7 +190,7 @@ pub fn sanitize_terminal_text(raw: &str, max_chars: usize) -> String {
                 Some('[') => {
                     // CSI sequence: consume parameter/intermediate bytes until final byte 0x40..=0x7E
                     chars.next();
-                    while let Some(c) = chars.next() {
+                    for c in chars.by_ref() {
                         let code = c as u32;
                         if (0x40..=0x7E).contains(&code) {
                             break;
@@ -991,7 +991,7 @@ pub fn build_isolated_command(
         "--log-file".to_string(),
         "/dev/null".to_string(),
         "--print-timeout".to_string(),
-        "25s".to_string(),
+        "40s".to_string(),
         "-p".to_string(),
         "/usage".to_string(),
         "--output-format".to_string(),
@@ -1040,7 +1040,7 @@ pub fn build_isolated_prime_command(
         "--log-file".to_string(),
         "/dev/null".to_string(),
         "--print-timeout".to_string(),
-        "25s".to_string(),
+        "40s".to_string(),
         "--disable-slash-commands".to_string(),
         "--model".to_string(),
         safe_model.to_string(),
@@ -1055,7 +1055,7 @@ pub fn build_isolated_prime_command(
 
 /// Validate that a conversation ID is a canonical lowercase/uppercase ASCII hex UUID
 /// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) to prevent path traversal when purging priming artifacts.
-pub fn validate_uuid<'a>(value: &'a str) -> Result<&'a str, SecurityError> {
+pub fn validate_uuid(value: &str) -> Result<&str, SecurityError> {
     let bytes = value.as_bytes();
     if bytes.len() != 36 {
         return Err(SecurityError(
@@ -1650,6 +1650,8 @@ pub fn format_resume_command_string(
     }
 }
 
+pub type PtyxisLaunchCommand = (Vec<String>, BTreeMap<String, String>, PathBuf);
+
 /// Build the verified `(argv, outer_env, verified_workspace)` tuple to open a new `ptyxis` tab
 /// directly into `agy --conversation <uuid>` for the given profile mode (`host`, `isolated_home`, `toolbox`, `distrobox`).
 pub fn build_ptyxis_tab_command(
@@ -1658,7 +1660,7 @@ pub fn build_ptyxis_tab_command(
     ptyxis_bin: &Path,
     agy_bin: &Path,
     real_home: Option<&Path>,
-) -> Result<(Vec<String>, BTreeMap<String, String>, PathBuf), SecurityError> {
+) -> Result<PtyxisLaunchCommand, SecurityError> {
     let verified_ptyxis = verify_safe_executable(ptyxis_bin)?;
     let verified_agy = verify_safe_executable(agy_bin)?;
     let cid = validate_uuid(session.conversation_id.trim())?;

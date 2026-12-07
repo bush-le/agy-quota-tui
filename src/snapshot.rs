@@ -51,7 +51,7 @@ impl AnsiPalette {
     }
 }
 
-fn color_for_fraction<'a>(frac: f64, pal: &'a AnsiPalette) -> &'a str {
+fn color_for_fraction(frac: f64, pal: &AnsiPalette) -> &str {
     let clamped = safe_fraction(frac);
     if clamped < 0.25 {
         &pal.red
