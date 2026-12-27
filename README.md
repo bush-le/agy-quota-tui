@@ -39,7 +39,7 @@ Developers running multiple **Google Antigravity CLI (`agy`)** subscriptions—s
 ### 1. Interactive Live TUI Dashboard (`agy-top`)
 
 ```text
- AGY Quota Monitor   Theme: tokyo-night  │  01:30:35
+ AGY Quota Monitor   Quota   Analytics   Sessions           ● tokyo-night · 01:30:35
 ╭─ AGY MULTI-ACCOUNT QUOTA  │  Interval: 5m (04:58) · Filter: All (5h + Weekly) · Updated: 01:30:35 ────╮
 │ BEST ACCOUNT  >  Gemini: agy3 (5h: 100% · Wk: 100%)   │   Claude / GPT: agy3 (5h: 100% · Wk: 100%)    │
 ╰───────────────────────────────────────────────────────────────────────────────────────────────────────╯
@@ -56,7 +56,7 @@ Developers running multiple **Google Antigravity CLI (`agy`)** subscriptions—s
 │  Claude & GPT     █████░░░░░ 49%││  Claude & GPT     █████░░░░░ 53%││  Claude & GPT     ██████████100%│
 │    Reset: 6d 09h 31m (04/11)   ││    Reset: 3d 02h 54m (01/11)   ││    Reset: 6d 23h 59m (05/11)   │
 ╰────────────────────── cmd: agy ╯╰───────────────────── cmd: agy2 ╯╰───────────────────── cmd: agy3 ╯
- r  Refresh   f  Filter 5h/All   i  Interval   t  Theme   q  Quit
+ [/]  Tab   ←/→/↑/↓  Select   Enter  Open   c  Copy   r  Sync   f  5h/All   i  Intv   t  Theme   q  Quit
 ```
 
 ### 2. Instant CLI Snapshot (`agy-top -s`)
@@ -81,16 +81,16 @@ Developers running multiple **Google Antigravity CLI (`agy`)** subscriptions—s
 ## Key Features
 
 - **100% Safe Native Rust (`#![forbid(unsafe_code)]`)**:
-  - Compiles to a single standalone ~1 MB native binary (`ratatui` + `crossterm`) with `< 2ms` startup time and zero Python/Node runtime dependencies.
+  - Compiles to a single standalone ~1.9 MB native binary (`ratatui` + `crossterm`) with `< 5ms` cached startup time and zero Python/Node runtime dependencies.
 - **Icon-Free Terminal Rendering**:
   - Uses pure fixed-width ASCII and standard box-drawing characters with zero ambiguous-width emojis, guaranteeing crisp alignment across every terminal emulator and monospace font.
 - **Dual Execution Modes**:
-  - **Interactive Live TUI (`agy-top`)**: Full-screen dashboard with 1-second live countdown ticks, non-blocking parallel background sync, and 5 built-in 24-bit color themes (`tokyo-night`, `catppuccin-mocha`, `dracula`, `nord`, `gruvbox`).
+  - **Interactive Live TUI (`agy-top`)**: Full-screen dashboard with 1-second live countdown ticks, non-blocking parallel background sync, and 7 built-in 24-bit color themes (`tokyo-night`, `catppuccin-mocha`, `dracula`, `nord`, `gruvbox`, `github-light-high-contrast`, `catppuccin-latte`).
   - **Instant CLI Snapshot (`agy-top -s`)**: Prints a 24-bit TrueColor summary directly to stdout and exits (`agy-top -sc` renders from cache in `< 5ms`).
 - **Auto-Responsive Terminal Grid**:
   - Automatically adapts between **3 columns** on wide monitors (`>= 122` cols), **2 columns** on medium windows (`82..121` cols), and a **1-column vertical stack** inside narrow **VS Code Split Terminals** (`< 82` cols).
 - **Zero Token Cost & Zero Log Clutter**:
-  - Queries `agy --log-file /dev/null --print-timeout 25s -p "/usage" --output-format json` concurrently across all accounts (`0` LLM tokens consumed, `0` conversation DB files created, `0` log files written).
+  - Queries `agy --log-file /dev/null --print-timeout 40s -p "/usage" --output-format json` concurrently across all accounts (`0` LLM tokens consumed, `0` conversation DB files created, `0` log files written).
 - **Smart Auto-Refresh on Window Reset**:
   - Automatically triggers a fresh background sync when any active 5-hour or weekly quota bucket reaches `00m 00s`, plus configurable periodic polling (`2m` / `5m` / `15m`).
 
@@ -140,18 +140,30 @@ rm -rf "$HOME/.config/agy-tui" "$HOME/.cache/agy-tui" "${XDG_RUNTIME_DIR:-/run/u
 | `agy-top -sc` / `-s -c` / `--cached` | Print the most recent cached snapshot immediately (`< 5ms`) |
 | `agy-top --list-profiles` | List all auto-discovered or configured account profiles |
 | `agy-top --json` | Output sanitized quota snapshots and recommendations as JSON |
+| `agy-top stats [--window 24h\|7d\|30d\|all] [--profile ID] [--project NAME] [--json]` | Local summary, cache-loss root causes, prompting habits radar & top 3 fixes |
+| `agy-top sessions [--window ...] [--profile ID] [--project NAME] [--flagged] [--limit N] [--sort recent\|score\|tokens] [--json]` | Audit root sessions with rolled-up subagent metrics and anti-pattern flags |
+| `agy-top inspect [CID_PREFIX] [--profile ID] [--json]` | Deep visual session diagnostics (context/cache sparklines, cache-break timeline, prompting mistakes & fixes) |
 | `agy-top -v` / `--version` | Display version information |
 | `agy-top -h` / `--help` | Display help message |
 
-### Interactive TUI Keybindings
+### Interactive 3-Tab TUI Keybindings
 
-| Key | Action |
-| :---: | :--- |
-| `r` | Trigger an immediate parallel refresh across all accounts (debounced single-flight) |
-| `f` | Toggle bucket filter: **All Limits (5h + Weekly)** <-> **5-Hour Limits Only** |
-| `i` | Cycle auto-refresh polling interval: **2m** -> **5m** (default) -> **15m** |
-| `t` | Cycle color theme: `tokyo-night` -> `catppuccin-mocha` -> `dracula` -> `nord` -> `gruvbox` |
-| `q` / `Esc` / `Ctrl+C` | Quit cleanly and restore terminal screen |
+| Key | Scope | Action |
+| :---: | :---: | :--- |
+| `[` / `]` or `F1`–`F3` | Global | Switch tabs: **Quota** · **Analytics** · **Sessions** |
+| `←/→` / `h/l` / `Tab` / `1-9` | Quota | Select account card |
+| `↑/↓` / `j/k` / `g/G` | Quota / Sessions | Navigate recent sessions or jump top/bottom (`Home`/`End`) |
+| `/` | Sessions | Live search filter by title, project, profile, or CID prefix (`Esc` clears) |
+| `Enter` / `o` | Quota | Open selected session in a new terminal tab |
+| `PgUp` / `PgDn` (`J` / `K`) | Sessions | Scroll deep diagnostic Inspector pane |
+| `Space` / `Enter` | Sessions | Toggle full-width zoom on the Inspector pane (`Esc` exits zoom) |
+| `c` / `y` | Quota | Copy resume command to clipboard |
+| `w` / `p` / `o` | Analytics / Sessions | Cycle time window (`24h`/`7d`/`30d`/`all`), profile filter, or sort order |
+| `r` | Global | Trigger immediate quota or local telemetry refresh |
+| `f` | Quota / Sessions | Toggle 5h-only filter (Quota) or cycle `All` / `Flagged` / `Live` (Sessions) |
+| `i` | Quota | Cycle auto-refresh polling interval: **2m** -> **5m** (default) -> **15m** |
+| `t` | Global | Cycle color theme (`tokyo-night`, `catppuccin-mocha`, `dracula`, `nord`, `gruvbox`, `github-light-high-contrast`, `catppuccin-latte`) |
+| `q` / `Esc` / `Ctrl+C` | Global | Quit cleanly |
 
 *(Filter mode, polling interval, and theme selections are automatically persisted to `~/.config/agy-tui/config.json`).*
 
@@ -221,6 +233,12 @@ To customize account labels or define profiles explicitly, create `~/.config/agy
   "poll_interval": 300,
   "filter_mode": "all",
   "theme": "tokyo-night",
+  "analytics_refresh_secs": 5,
+  "alert_thresholds": {
+    "cache_hit_min_pct": 60,
+    "context_bloat_pct": 60,
+    "error_loop_min": 3
+  },
   "profiles": [
     {
       "id": "agy",
@@ -266,7 +284,8 @@ To customize account labels or define profiles explicitly, create `~/.config/agy
 - **PATH Shadowing & Binary Ownership Verification**: Resolves `agy` exclusively from canonical paths (`~/.local/bin/agy`, `/usr/local/bin/agy`, `/usr/bin/agy`) and verifies that the binary and its entire parent directory chain are owned by `root` or the current effective UID and are not group/world-writable.
 - **Clean-Room Subprocess Isolation**: Spawns subprocesses with `Command::env_clear()`, an empty read-only working directory (`/usr/share/empty`), bounded stdout/stderr pipes (`256 KB`), and process-group timeout reaping (`-PGID`) so untrusted workspace hooks (`.gemini/settings.json`, `.mcp.json`) can never execute.
 - **Symlink & Hardlink-Safe Atomic I/O**: Reads and writes cache/config files using `O_NOFOLLOW`, `create_new(true)` (`O_EXCL`), `nlink == 1` verification, and strict `0600`/`0700` permissions.
-- **Terminal Escape & Secret Redaction**: Strips ANSI CSI, OSC-52 clipboard hijacking sequences, Unicode BiDi overrides, and C0/C1 control characters while automatically redacting OAuth tokens (`ya29.*`, `1//*`, `Bearer *`), email addresses, and local `$HOME` paths from any error messages.
+- **Local-Only Privacy & Zero-Content Analytics Cache**: Telemetry indexing (`conversation_summaries.db`, `conversations/<cid>.db`, `brain/<cid>/.system_generated/logs/transcript.jsonl`, `history.jsonl`) runs 100% locally in pure Rust with **0 LLM tokens** and no review subprocesses. `~/.cache/agy-tui/analytics-cache.jsonl` (`0600`) stores **only numeric metrics, counters, and redacted short metadata**—never raw prompt bodies, source code, or tool output.
+- **Terminal Escape & Secret Redaction**: Strips ANSI CSI, OSC-52 clipboard hijacking sequences, Unicode BiDi overrides, and C0/C1 control characters while automatically redacting OAuth tokens (`ya29.*`, `1//*`, `Bearer *`), GitHub/API keys (`ghp_*`, `github_pat_*`, `sk-*`, `AIza*`), JWTs, PEM private key blocks, URL credentials, IPv4/IPv6 addresses, email addresses, and local `$HOME` paths from outputs and tool error lines.
 - **Terms of Service Compliance**: Read-only visibility utility designed for legitimate multi-account workflows with a mandatory minimum polling interval floor (`>= 120s`).
 
 ---
@@ -282,14 +301,17 @@ agy-quota-tui/
 ├── LICENSE             # MIT License
 ├── README.md           # Project documentation
 └── src/
-    ├── main.rs         # Binary entrypoint (#![forbid(unsafe_code)])
-    ├── lib.rs          # CLI parser & command dispatch
-    ├── security.rs     # Process isolation, env_clear, O_NOFOLLOW I/O & redaction
-    ├── profiles.rs     # Zero-config profile discovery & declarative config validator
-    ├── models.rs       # Quota & recommendation data structures
-    ├── collector.rs    # Parallel thread-scoped collector & single-flight cache
-    ├── snapshot.rs     # Instant 24-bit TrueColor CLI snapshot renderer
-    └── tui.rs          # Interactive ratatui + crossterm dashboard
+    ├── main.rs          # Binary entrypoint (#![forbid(unsafe_code)])
+    ├── lib.rs           # CLI parser & subcommand dispatch
+    ├── security.rs      # Process isolation, env_clear, O_NOFOLLOW I/O & redaction
+    ├── profiles.rs      # Zero-config profile discovery & declarative config validator
+    ├── models.rs        # Quota & recommendation data structures
+    ├── collector.rs     # Parallel thread-scoped collector & single-flight cache
+    ├── sqlite_reader.rs # Pure-Rust read-only SQLite 3 B-tree + WAL reader
+    ├── telemetry.rs     # Local transcript/gen_metadata telemetry engine & 0600 cache
+    ├── analytics.rs     # Subagent roll-up, 0-100 scoring, flags, tips & ANSI renderers
+    ├── snapshot.rs      # Instant 24-bit TrueColor CLI snapshot renderer
+    └── tui.rs           # Interactive 3-tab ratatui + crossterm dashboard
 ```
 
 ---

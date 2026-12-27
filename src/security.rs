@@ -18,12 +18,16 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::models::{ProfileSpec, SessionSummary};
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+static CACHED_UID: OnceLock<u32> = OnceLock::new();
+static CACHED_USERNAME: OnceLock<String> = OnceLock::new();
+static CACHED_REAL_HOME: OnceLock<PathBuf> = OnceLock::new();
 
 pub const MIN_POLL_INTERVAL_SECONDS: u64 = 120;
 pub const MAX_POLL_INTERVAL_SECONDS: u64 = 3600;
@@ -48,16 +52,22 @@ impl fmt::Display for SecurityError {
 impl std::error::Error for SecurityError {}
 
 /// Obtain the current effective UID in 100% safe Rust via `/proc/self` (or `/dev/fd/0` lstat fallback).
+/// Cached once per process via `OnceLock`.
 pub fn current_uid() -> Result<u32, SecurityError> {
-    if let Ok(meta) = fs::metadata("/proc/self") {
-        return Ok(meta.uid());
+    if let Some(&uid) = CACHED_UID.get() {
+        return Ok(uid);
     }
-    if let Ok(meta) = fs::symlink_metadata("/dev/fd/0") {
-        return Ok(meta.uid());
-    }
-    Err(SecurityError(
-        "Unable to determine current process UID safely".to_string(),
-    ))
+    let resolved = if let Ok(meta) = fs::metadata("/proc/self") {
+        meta.uid()
+    } else if let Ok(meta) = fs::symlink_metadata("/dev/fd/0") {
+        meta.uid()
+    } else {
+        return Err(SecurityError(
+            "Unable to determine current process UID safely".to_string(),
+        ));
+    };
+    let _ = CACHED_UID.set(resolved);
+    Ok(resolved)
 }
 
 /// Refuse to run as `root` (`UID 0`) unless explicitly overridden for isolated container testing.
@@ -73,7 +83,12 @@ pub fn ensure_non_root() -> Result<u32, SecurityError> {
 }
 
 /// Resolve the canonical OS username for the current UID from `/etc/passwd` in 100% safe Rust.
+/// Cached once per process via `OnceLock`.
 pub fn get_current_username() -> String {
+    if let Some(u) = CACHED_USERNAME.get() {
+        return u.clone();
+    }
+    let mut found = "user".to_string();
     if let Ok(uid) = current_uid() {
         let uid_str = uid.to_string();
         if let Ok(content) = fs::read_to_string("/etc/passwd") {
@@ -82,17 +97,23 @@ pub fn get_current_username() -> String {
                 if parts.len() >= 3 && parts[2] == uid_str {
                     let candidate = parts[0].trim();
                     if validate_identifier(candidate, "username").is_ok() {
-                        return candidate.to_string();
+                        found = candidate.to_string();
+                        break;
                     }
                 }
             }
         }
     }
-    "user".to_string()
+    let _ = CACHED_USERNAME.set(found.clone());
+    found
 }
 
 /// Return the user's real home directory from `/etc/passwd` (preferred) or `$HOME`.
+/// Cached once per process via `OnceLock`.
 pub fn get_real_home_dir() -> Result<PathBuf, SecurityError> {
+    if let Some(h) = CACHED_REAL_HOME.get() {
+        return Ok(h.clone());
+    }
     let uid = current_uid()?;
     let uid_str = uid.to_string();
     if let Ok(content) = fs::read_to_string("/etc/passwd") {
@@ -101,6 +122,7 @@ pub fn get_real_home_dir() -> Result<PathBuf, SecurityError> {
             if parts.len() >= 6 && parts[2] == uid_str {
                 let candidate = PathBuf::from(parts[5].trim());
                 if candidate.is_absolute() && candidate.exists() {
+                    let _ = CACHED_REAL_HOME.set(candidate.clone());
                     return Ok(candidate);
                 }
             }
@@ -109,6 +131,7 @@ pub fn get_real_home_dir() -> Result<PathBuf, SecurityError> {
     if let Some(h) = env::var_os("HOME") {
         let p = PathBuf::from(h);
         if p.is_absolute() {
+            let _ = CACHED_REAL_HOME.set(p.clone());
             return Ok(p);
         }
     }
@@ -148,6 +171,18 @@ pub fn validate_json_filename(filename: &str) -> Result<&str, SecurityError> {
         )));
     }
     let stem = &filename[..filename.len() - 5];
+    validate_identifier(stem, "filename")?;
+    Ok(filename)
+}
+
+/// Validate a safe JSONL filename `^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}\.jsonl$`.
+pub fn validate_jsonl_filename(filename: &str) -> Result<&str, SecurityError> {
+    if !filename.ends_with(".jsonl") {
+        return Err(SecurityError(format!(
+            "Unsafe JSONL filename (must end with .jsonl): {filename}"
+        )));
+    }
+    let stem = &filename[..filename.len() - 6];
     validate_identifier(stem, "filename")?;
     Ok(filename)
 }
@@ -389,9 +424,285 @@ pub fn anonymize_home_path(input: &str) -> String {
     input.to_string()
 }
 
-/// Sanitize terminal escapes and redact OAuth tokens, refresh tokens, API keys, OAuth URLs, emails, and local HOME paths.
-pub fn redact_sensitive_text(raw: &str, max_chars: usize) -> String {
-    let mut s = sanitize_terminal_text(raw, max_chars.saturating_mul(2));
+fn redact_pem_blocks(input: &str) -> String {
+    const PEM_BEGIN_PREFIX: &str = "-----BEGIN ";
+    const PEM_PRIVATE_SUFFIX: &str = "PRIVATE KEY-----";
+    const PEM_END_PREFIX: &str = "-----END ";
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(b_idx) = rest.find(PEM_BEGIN_PREFIX) {
+        out.push_str(&rest[..b_idx]);
+        let after_begin = &rest[b_idx + PEM_BEGIN_PREFIX.len()..];
+        let Some(suf_rel) = after_begin.find(PEM_PRIVATE_SUFFIX) else {
+            out.push_str(&rest[b_idx..b_idx + PEM_BEGIN_PREFIX.len()]);
+            rest = after_begin;
+            continue;
+        };
+        let label = &after_begin[..suf_rel];
+        let valid_label = label.len() <= 32
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b == b' ' || b == b'-');
+        if !valid_label {
+            out.push_str(&rest[b_idx..b_idx + PEM_BEGIN_PREFIX.len()]);
+            rest = after_begin;
+            continue;
+        }
+        out.push_str("[REDACTED_PRIVATE_KEY]");
+        let after_header = &after_begin[suf_rel + PEM_PRIVATE_SUFFIX.len()..];
+        if let Some(end_rel) = after_header.find(PEM_END_PREFIX) {
+            let after_end_prefix = &after_header[end_rel + PEM_END_PREFIX.len()..];
+            if let Some(end_suf_rel) = after_end_prefix.find(PEM_PRIVATE_SUFFIX) {
+                rest = &after_end_prefix[end_suf_rel + PEM_PRIVATE_SUFFIX.len()..];
+                continue;
+            }
+        }
+        // Unclosed PEM header: redact remainder to avoid leaking partial key material.
+        return out;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_url_credentials(input: &str) -> String {
+    if !input.contains("://") || !input.contains('@') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_idx) = rest.find("://") {
+        let after_scheme = &rest[scheme_idx + 3..];
+        out.push_str(&rest[..scheme_idx + 3]);
+        // Authority ends at whitespace, '/', '?', '#', '"', or '\''
+        let auth_len: usize = after_scheme
+            .chars()
+            .take_while(|&c| {
+                !c.is_whitespace()
+                    && !matches!(c, '/' | '?' | '#' | '"' | '\'' | '>' | ')')
+            })
+            .map(char::len_utf8)
+            .sum();
+        let authority = &after_scheme[..auth_len];
+        if let Some(at_pos) = authority.rfind('@') {
+            if authority[..at_pos].contains(':') {
+                out.push_str("[REDACTED]");
+                out.push_str(&authority[at_pos..]);
+            } else {
+                out.push_str(authority);
+            }
+        } else {
+            out.push_str(authority);
+        }
+        rest = &after_scheme[auth_len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_jwts(input: &str) -> String {
+    if !input.contains("eyJ") {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find("eyJ") {
+        out.push_str(&rest[..idx]);
+        let candidate_src = &rest[idx..];
+        let tok_len: usize = candidate_src
+            .chars()
+            .take_while(|&c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .map(char::len_utf8)
+            .sum();
+        let tok = &candidate_src[..tok_len];
+        let parts: Vec<&str> = tok.split('.').collect();
+        let is_jwt = tok.len() >= 30
+            && parts.len() == 3
+            && parts[0].len() >= 8
+            && parts[1].len() >= 8
+            && parts[2].len() >= 8;
+        if is_jwt {
+            out.push_str("[REDACTED_JWT]");
+        } else {
+            out.push_str(tok);
+        }
+        rest = &candidate_src[tok_len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_valid_ipv6_body(body: &str) -> bool {
+    if body.len() < 3 || !body.contains(':') || body.contains(":::") {
+        return false;
+    }
+    if !body
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+    {
+        return false;
+    }
+    let colons = body.bytes().filter(|&b| b == b':').count();
+    let has_double_colon = body.contains("::");
+    if !has_double_colon && colons < 3 {
+        return false;
+    }
+    if has_double_colon && colons < 2 {
+        return false;
+    }
+    if body.split("::").count() > 2 {
+        return false;
+    }
+    let mut non_empty_groups = 0usize;
+    for part in body.split(':') {
+        if part.is_empty() {
+            continue;
+        }
+        non_empty_groups += 1;
+        if part.contains('.') {
+            if parse_ipv4_len(part) != Some(part.len()) {
+                return false;
+            }
+        } else if part.len() > 4 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+    }
+    if non_empty_groups == 0 {
+        return false;
+    }
+    if has_double_colon && colons < 3 {
+        // Avoid matching short Rust-style tokens like `a::b`; require at least one decimal digit.
+        if !body.bytes().any(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_port_suffix(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b':') {
+        return 0;
+    }
+    let digit_len = bytes[1..].iter().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len == 0 || digit_len > 5 {
+        return 0;
+    }
+    let after = 1 + digit_len;
+    if let Some(&next) = bytes.get(after) {
+        if next.is_ascii_alphanumeric() || next == b':' || next == b'.' {
+            return 0;
+        }
+    }
+    match s[1..after].parse::<u32>() {
+        Ok(port) if (1..=65535).contains(&port) => after,
+        _ => 0,
+    }
+}
+
+fn parse_ipv4_len(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut idx = 0usize;
+    for octet_i in 0..4 {
+        let start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        let part_len = idx - start;
+        if part_len == 0 || part_len > 3 {
+            return None;
+        }
+        let part = &s[start..idx];
+        if part.parse::<u8>().is_err() {
+            return None;
+        }
+        if octet_i < 3 {
+            if bytes.get(idx) != Some(&b'.') {
+                return None;
+            }
+            idx += 1;
+        }
+    }
+    if let Some(&next) = bytes.get(idx) {
+        if next.is_ascii_alphanumeric() || next == b'.' || next == b'_' {
+            return None;
+        }
+    }
+    Some(idx)
+}
+
+fn redact_ip_addresses(input: &str) -> String {
+    if !input.contains(':') && !input.contains('.') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // 1. Bracketed IPv6: [2606:4700:...]:44546
+        if bytes[i] == b'[' {
+            if let Some(rel_end) = input[i + 1..].find(']') {
+                let inner = &input[i + 1..i + 1 + rel_end];
+                if is_valid_ipv6_body(inner) {
+                    let after_bracket = i + 1 + rel_end + 1;
+                    let port_len = parse_port_suffix(&input[after_bracket..]);
+                    out.push_str("[REDACTED_IP]");
+                    i = after_bracket + port_len;
+                    continue;
+                }
+            }
+        }
+
+        let prev_is_word = i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'_'
+                || bytes[i - 1] == b'.');
+
+        // 2. Bare IPv6 token
+        if !prev_is_word && (bytes[i].is_ascii_hexdigit() || bytes[i] == b':') {
+            let mut j = i;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_hexdigit() || bytes[j] == b':' || bytes[j] == b'.')
+            {
+                j += 1;
+            }
+            // Trim trailing '.' that might be sentence punctuation
+            let mut end = j;
+            while end > i && bytes[end - 1] == b'.' {
+                end -= 1;
+            }
+            let cand = &input[i..end];
+            let next_is_word = end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+            if !next_is_word && is_valid_ipv6_body(cand) {
+                out.push_str("[REDACTED_IP]");
+                i = end;
+                continue;
+            }
+        }
+
+        // 3. Bare IPv4 address (optionally with :port)
+        if !prev_is_word && bytes[i].is_ascii_digit() {
+            if let Some(ip_len) = parse_ipv4_len(&input[i..]) {
+                let after_ip = i + ip_len;
+                let port_len = parse_port_suffix(&input[after_ip..]);
+                out.push_str("[REDACTED_IP]");
+                i = after_ip + port_len;
+                continue;
+            }
+        }
+
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn redact_all_secrets(mut s: String) -> String {
+    s = redact_pem_blocks(&s);
     s = redact_prefix_token(
         &s,
         "https://accounts.google.com/o/oauth2/",
@@ -402,11 +713,23 @@ pub fn redact_sensitive_text(raw: &str, max_chars: usize) -> String {
     s = redact_prefix_token(&s, "1//", 8, "[REDACTED_REFRESH_TOKEN]");
     s = redact_prefix_token(&s, "AIza", 16, "[REDACTED_API_KEY]");
     s = redact_prefix_token(&s, "GOCSPX-", 8, "[REDACTED_CLIENT_SECRET]");
+    for gh_prefix in ["github_pat_", "ghp_", "gho_", "ghu_", "ghs_"] {
+        s = redact_prefix_token(&s, gh_prefix, 12, "[REDACTED_GH_TOKEN]");
+    }
+    s = redact_prefix_token(&s, "sk-", 16, "[REDACTED_SECRET_KEY]");
+    s = redact_jwts(&s);
+    s = redact_url_credentials(&s);
     s = redact_bearer(&s);
     s = redact_query_params(&s);
     s = redact_emails(&s);
-    s = anonymize_home_path(&s);
+    s = redact_ip_addresses(&s);
+    anonymize_home_path(&s)
+}
 
+/// Sanitize terminal escapes and redact OAuth tokens, refresh tokens, API keys, GitHub tokens,
+/// JWTs, PEM blocks, URL credentials, OAuth URLs, emails, IPv4/IPv6 addresses, and local HOME paths.
+pub fn redact_sensitive_text(raw: &str, max_chars: usize) -> String {
+    let s = redact_all_secrets(sanitize_terminal_text(raw, max_chars.saturating_mul(2)));
     let count = s.chars().count();
     if count > max_chars && max_chars > 1 {
         let mut truncated: String = s.chars().take(max_chars - 1).collect();
@@ -711,6 +1034,19 @@ pub fn get_safe_cache_dir(real_home: Option<&Path>) -> Result<PathBuf, SecurityE
     ensure_private_dir(&cache_root.join("agy-tui"), 0o700)
 }
 
+/// Return a validated persistent `0700` cache directory (`~/.cache/agy-tui`).
+/// Used for incremental analytics cache and quota history that must survive reboots.
+/// Never falls back to `/tmp`.
+pub fn get_safe_persistent_cache_dir(real_home: Option<&Path>) -> Result<PathBuf, SecurityError> {
+    let raw_home = match real_home {
+        Some(h) => h.to_path_buf(),
+        None => get_real_home_dir()?,
+    };
+    let home = verify_safe_home_dir(&raw_home, real_home)?;
+    let cache_root = ensure_private_dir(&home.join(".cache"), 0o700)?;
+    ensure_private_dir(&cache_root.join("agy-tui"), 0o700)
+}
+
 /// Return a validated `0700` configuration directory (`~/.config/agy-tui`).
 pub fn get_safe_config_dir(real_home: Option<&Path>) -> Result<PathBuf, SecurityError> {
     let raw_home = match real_home {
@@ -862,8 +1198,20 @@ pub const ALLOWED_PRIMING_MODELS: [&str; 6] = [
     "Gemini 4 Argon (Low)",
 ];
 
-const RECOGNIZED_MODEL_FAMILIES: [&str; 10] = [
-    "gemini", "claude", "gpt", "sonnet", "opus", "haiku", "argon", "neon", "hydrogen", "flash",
+const RECOGNIZED_MODEL_FAMILIES: [&str; 13] = [
+    "gemini",
+    "claude",
+    "gpt",
+    "sonnet",
+    "opus",
+    "haiku",
+    "argon",
+    "neon",
+    "hydrogen",
+    "helium",
+    "carbon",
+    "orchestrator",
+    "flash",
 ];
 
 /// Validate a priming model name/id strictly against flag injection and control characters.
@@ -1187,6 +1535,16 @@ pub fn purge_priming_conversation(
 /// Atomically write JSON bytes into a validated `0700` directory using `O_EXCL | O_NOFOLLOW` (`0600`).
 pub fn atomic_write_json(dir_path: &Path, filename: &str, json_bytes: &[u8]) -> Result<PathBuf, SecurityError> {
     validate_json_filename(filename)?;
+    atomic_write_in_dir(dir_path, filename, json_bytes)
+}
+
+/// Atomically write JSONL bytes into a validated `0700` directory using `O_EXCL | O_NOFOLLOW` (`0600`).
+pub fn atomic_write_jsonl(dir_path: &Path, filename: &str, bytes: &[u8]) -> Result<PathBuf, SecurityError> {
+    validate_jsonl_filename(filename)?;
+    atomic_write_in_dir(dir_path, filename, bytes)
+}
+
+fn atomic_write_in_dir(dir_path: &Path, filename: &str, bytes: &[u8]) -> Result<PathBuf, SecurityError> {
     let safe_dir = ensure_private_dir(dir_path, 0o700)?;
     let target = safe_dir.join(filename);
     let uid = current_uid()?;
@@ -1230,7 +1588,7 @@ pub fn atomic_write_json(dir_path: &Path, filename: &str, json_bytes: &[u8]) -> 
 
     let write_res = (|| -> std::io::Result<()> {
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        file.write_all(json_bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
     })();
@@ -1239,7 +1597,7 @@ pub fn atomic_write_json(dir_path: &Path, filename: &str, json_bytes: &[u8]) -> 
         drop(file);
         let _ = fs::remove_file(&tmp_path);
         return Err(SecurityError(format!(
-            "Failed writing temporary JSON {}: {e}",
+            "Failed writing temporary file {}: {e}",
             tmp_path.display()
         )));
     }
@@ -1254,6 +1612,116 @@ pub fn atomic_write_json(dir_path: &Path, filename: &str, json_bytes: &[u8]) -> 
     }
 
     Ok(target)
+}
+
+/// Safely read raw bytes from a validated `0700` directory with `O_NOFOLLOW`, ownership, `nlink == 1`, and size cap.
+pub fn safe_read_bytes(
+    dir_path: &Path,
+    filename: &str,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, SecurityError> {
+    if validate_json_filename(filename).is_err() && validate_jsonl_filename(filename).is_err() {
+        return Err(SecurityError(format!(
+            "Unsafe filename (must end with .json or .jsonl): {filename}"
+        )));
+    }
+    let safe_dir = ensure_private_dir(dir_path, 0o700)?;
+    let target = safe_dir.join(filename);
+    let uid = current_uid()?;
+
+    let lst = match fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(SecurityError(format!(
+                "Cannot lstat {}: {e}",
+                target.display()
+            )))
+        }
+    };
+
+    if lst.file_type().is_symlink() {
+        return Err(SecurityError(format!(
+            "Refusing to read symlinked file: {}",
+            target.display()
+        )));
+    }
+    if !lst.file_type().is_file() {
+        return Err(SecurityError(format!(
+            "Refusing to read non-regular file: {}",
+            target.display()
+        )));
+    }
+    if lst.uid() != uid {
+        return Err(SecurityError(format!(
+            "File {} owned by untrusted UID {}",
+            target.display(),
+            lst.uid()
+        )));
+    }
+    if (lst.mode() & 0o022) != 0 {
+        return Err(SecurityError(format!(
+            "File {} is group/world-writable",
+            target.display()
+        )));
+    }
+
+    let file: File = match OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW_FLAG)
+        .open(&target)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(SecurityError(format!(
+                "Cannot open {} (symlink or permission error): {e}",
+                target.display()
+            )))
+        }
+    };
+
+    let fst = file
+        .metadata()
+        .map_err(|e| SecurityError(format!("fstat failed on {}: {e}", target.display())))?;
+    if !fst.file_type().is_file() || fst.uid() != uid {
+        return Err(SecurityError(format!(
+            "File descriptor validation failed for {}",
+            target.display()
+        )));
+    }
+    if fst.nlink() > 1 {
+        return Err(SecurityError(format!(
+            "Refusing to read hardlinked file (nlink={}): {}",
+            fst.nlink(),
+            target.display()
+        )));
+    }
+    if (fst.mode() & 0o022) != 0 {
+        return Err(SecurityError(format!(
+            "File descriptor for {} is group/world-writable",
+            target.display()
+        )));
+    }
+    if fst.len() > max_bytes {
+        return Err(SecurityError(format!(
+            "File {} exceeds maximum allowed size ({} > {max_bytes})",
+            target.display(),
+            fst.len()
+        )));
+    }
+
+    let mut buf = Vec::with_capacity((fst.len() as usize).min(max_bytes as usize));
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| SecurityError(format!("Error reading {}: {e}", target.display())))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(SecurityError(format!(
+            "File {} read exceeded {max_bytes} bytes",
+            target.display()
+        )));
+    }
+    Ok(Some(buf))
 }
 
 /// Safely read a JSON file with `O_NOFOLLOW`, ownership verification, hardlink rejection (`nlink == 1`), and size cap.
@@ -1397,6 +1865,460 @@ pub fn kill_process_group(child: &mut Child) {
 
 pub const MAX_SQLITE_DB_BYTES: u64 = 67_108_864; // 64 MB
 pub const MAX_SQLITE_WAL_BYTES: u64 = 16_777_216; // 16 MB
+pub const MAX_CONV_DB_BYTES: u64 = 134_217_728; // 128 MB
+pub const MAX_TRANSCRIPT_BYTES: u64 = 67_108_864; // 64 MB
+pub const MAX_HISTORY_BYTES: u64 = 16_777_216; // 16 MB
+
+/// Strict allowlist of local Antigravity telemetry files that `agy-top` may read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelemetryFileKind<'a> {
+    ConversationSummariesDb,
+    ConversationSummariesWal,
+    ConversationDb(&'a str),
+    ConversationWal(&'a str),
+    TranscriptJsonl(&'a str),
+    HistoryJsonl,
+}
+
+/// Verified open read-only telemetry file with metadata for incremental cache keys.
+pub struct VerifiedTelemetryFile {
+    pub file: File,
+    pub len: u64,
+    pub mtime_secs: u64,
+}
+
+fn meta_mtime_secs(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn resolve_telemetry_target(
+    profile_home: &Path,
+    kind: TelemetryFileKind<'_>,
+    real_home: Option<&Path>,
+) -> Result<Option<(PathBuf, u32, u64)>, SecurityError> {
+    let verified_home = verify_safe_home_dir(profile_home, real_home)?;
+    let uid = current_uid()?;
+
+    let (rel_dirs, leaf, max_bytes): (Vec<String>, String, u64) = match kind {
+        TelemetryFileKind::ConversationSummariesDb => (
+            vec![".gemini".to_string(), "antigravity-cli".to_string()],
+            "conversation_summaries.db".to_string(),
+            MAX_SQLITE_DB_BYTES,
+        ),
+        TelemetryFileKind::ConversationSummariesWal => (
+            vec![".gemini".to_string(), "antigravity-cli".to_string()],
+            "conversation_summaries.db-wal".to_string(),
+            MAX_SQLITE_WAL_BYTES,
+        ),
+        TelemetryFileKind::ConversationDb(raw_cid) => {
+            let cid = validate_uuid(raw_cid.trim())?;
+            (
+                vec![
+                    ".gemini".to_string(),
+                    "antigravity-cli".to_string(),
+                    "conversations".to_string(),
+                ],
+                format!("{cid}.db"),
+                MAX_CONV_DB_BYTES,
+            )
+        }
+        TelemetryFileKind::ConversationWal(raw_cid) => {
+            let cid = validate_uuid(raw_cid.trim())?;
+            (
+                vec![
+                    ".gemini".to_string(),
+                    "antigravity-cli".to_string(),
+                    "conversations".to_string(),
+                ],
+                format!("{cid}.db-wal"),
+                MAX_SQLITE_WAL_BYTES,
+            )
+        }
+        TelemetryFileKind::TranscriptJsonl(raw_cid) => {
+            let cid = validate_uuid(raw_cid.trim())?;
+            (
+                vec![
+                    ".gemini".to_string(),
+                    "antigravity-cli".to_string(),
+                    "brain".to_string(),
+                    cid.to_string(),
+                    ".system_generated".to_string(),
+                    "logs".to_string(),
+                ],
+                "transcript.jsonl".to_string(),
+                MAX_TRANSCRIPT_BYTES,
+            )
+        }
+        TelemetryFileKind::HistoryJsonl => (
+            vec![".gemini".to_string(), "antigravity-cli".to_string()],
+            "history.jsonl".to_string(),
+            MAX_HISTORY_BYTES,
+        ),
+    };
+
+    let mut cur = verified_home;
+    for seg in rel_dirs {
+        cur = cur.join(seg);
+        let lst = match fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(SecurityError(format!(
+                    "Cannot lstat telemetry directory {}: {e}",
+                    cur.display()
+                )))
+            }
+        };
+        if lst.file_type().is_symlink() {
+            return Err(SecurityError(format!(
+                "Refusing symlinked telemetry directory: {}",
+                cur.display()
+            )));
+        }
+        if !lst.file_type().is_dir() {
+            return Err(SecurityError(format!(
+                "Telemetry path is not a directory: {}",
+                cur.display()
+            )));
+        }
+        if lst.uid() != uid {
+            return Err(SecurityError(format!(
+                "Telemetry directory {} owned by untrusted UID {}",
+                cur.display(),
+                lst.uid()
+            )));
+        }
+        if (lst.mode() & 0o022) != 0 {
+            return Err(SecurityError(format!(
+                "Telemetry directory {} is group/world-writable",
+                cur.display()
+            )));
+        }
+    }
+
+    Ok(Some((cur.join(leaf), uid, max_bytes)))
+}
+
+/// Safely open an allowlisted local Antigravity telemetry file read-only with
+/// `O_NOFOLLOW`, ownership, hardlink (`nlink == 1`), mode, and size checks.
+pub fn open_verified_telemetry_file(
+    profile_home: &Path,
+    kind: TelemetryFileKind<'_>,
+    real_home: Option<&Path>,
+) -> Result<Option<VerifiedTelemetryFile>, SecurityError> {
+    let Some((target, uid, max_bytes)) = resolve_telemetry_target(profile_home, kind, real_home)?
+    else {
+        return Ok(None);
+    };
+
+    let lst = match fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(SecurityError(format!(
+                "Cannot lstat telemetry file {}: {e}",
+                target.display()
+            )))
+        }
+    };
+    if lst.file_type().is_symlink() {
+        return Err(SecurityError(format!(
+            "Refusing to read symlinked telemetry file: {}",
+            target.display()
+        )));
+    }
+    if !lst.file_type().is_file() {
+        return Err(SecurityError(format!(
+            "Refusing to read non-regular telemetry file: {}",
+            target.display()
+        )));
+    }
+    if lst.uid() != uid {
+        return Err(SecurityError(format!(
+            "Telemetry file {} owned by untrusted UID {}",
+            target.display(),
+            lst.uid()
+        )));
+    }
+    if (lst.mode() & 0o022) != 0 {
+        return Err(SecurityError(format!(
+            "Telemetry file {} is group/world-writable",
+            target.display()
+        )));
+    }
+
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW_FLAG)
+        .open(&target)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(SecurityError(format!(
+                "Cannot open telemetry file {}: {e}",
+                target.display()
+            )))
+        }
+    };
+
+    let fst = file.metadata().map_err(|e| {
+        SecurityError(format!(
+            "fstat failed on telemetry file {}: {e}",
+            target.display()
+        ))
+    })?;
+    if !fst.file_type().is_file() || fst.uid() != uid {
+        return Err(SecurityError(format!(
+            "Telemetry file descriptor validation failed for {}",
+            target.display()
+        )));
+    }
+    if fst.nlink() != 1 {
+        return Err(SecurityError(format!(
+            "Refusing to read hardlinked telemetry file (nlink={}): {}",
+            fst.nlink(),
+            target.display()
+        )));
+    }
+    if (fst.mode() & 0o022) != 0 {
+        return Err(SecurityError(format!(
+            "Telemetry file descriptor for {} is group/world-writable",
+            target.display()
+        )));
+    }
+    if fst.len() > max_bytes {
+        return Err(SecurityError(format!(
+            "Telemetry file {} exceeds maximum allowed size ({} > {max_bytes})",
+            target.display(),
+            fst.len()
+        )));
+    }
+
+    Ok(Some(VerifiedTelemetryFile {
+        file,
+        len: fst.len(),
+        mtime_secs: meta_mtime_secs(&fst),
+    }))
+}
+
+fn verify_safe_subdir(path: &Path, uid: u32) -> Result<bool, SecurityError> {
+    let lst = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(SecurityError(format!(
+                "Cannot lstat telemetry directory {}: {e}",
+                path.display()
+            )))
+        }
+    };
+    if lst.file_type().is_symlink() {
+        return Err(SecurityError(format!(
+            "Refusing symlinked telemetry directory: {}",
+            path.display()
+        )));
+    }
+    if !lst.file_type().is_dir() {
+        return Err(SecurityError(format!(
+            "Telemetry path is not a directory: {}",
+            path.display()
+        )));
+    }
+    if lst.uid() != uid {
+        return Err(SecurityError(format!(
+            "Telemetry directory {} owned by untrusted UID {}",
+            path.display(),
+            lst.uid()
+        )));
+    }
+    if (lst.mode() & 0o022) != 0 {
+        return Err(SecurityError(format!(
+            "Telemetry directory {} is group/world-writable",
+            path.display()
+        )));
+    }
+    Ok(true)
+}
+
+fn stat_verified_leaf(target: &Path, uid: u32, max_bytes: u64) -> Option<(u64, u64)> {
+    let lst = fs::symlink_metadata(target).ok()?;
+    if lst.file_type().is_symlink()
+        || !lst.file_type().is_file()
+        || lst.uid() != uid
+        || lst.nlink() != 1
+        || (lst.mode() & 0o022) != 0
+        || lst.len() > max_bytes
+    {
+        return None;
+    }
+    Some((lst.len(), meta_mtime_secs(&lst)))
+}
+
+fn open_verified_leaf(target: &Path, uid: u32, max_bytes: u64) -> Option<VerifiedTelemetryFile> {
+    let lst = fs::symlink_metadata(target).ok()?;
+    if lst.file_type().is_symlink()
+        || !lst.file_type().is_file()
+        || lst.uid() != uid
+        || (lst.mode() & 0o022) != 0
+    {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW_FLAG)
+        .open(target)
+        .ok()?;
+    let fst = file.metadata().ok()?;
+    if !fst.file_type().is_file()
+        || fst.uid() != uid
+        || fst.nlink() != 1
+        || (fst.mode() & 0o022) != 0
+        || fst.len() > max_bytes
+    {
+        return None;
+    }
+    Some(VerifiedTelemetryFile {
+        file,
+        len: fst.len(),
+        mtime_secs: meta_mtime_secs(&fst),
+    })
+}
+
+/// `(len, mtime_secs)` fingerprint for a verified local telemetry file.
+pub type FileStat = (u64, u64);
+
+/// Pre-verified telemetry directory roots for a single Antigravity CLI profile.
+/// Eliminates thousands of redundant `canonicalize()` / ancestor `lstat()` calls per scan.
+#[derive(Debug, Clone)]
+pub struct VerifiedTelemetryDirs {
+    uid: u32,
+    cli_dir: PathBuf,
+    conv_dir: Option<PathBuf>,
+    brain_dir: Option<PathBuf>,
+}
+
+impl VerifiedTelemetryDirs {
+    pub fn open(profile_home: &Path, real_home: Option<&Path>) -> Result<Option<Self>, SecurityError> {
+        let verified_home = verify_safe_home_dir(profile_home, real_home)?;
+        let uid = current_uid()?;
+        let gemini_dir = verified_home.join(".gemini");
+        if !verify_safe_subdir(&gemini_dir, uid)? {
+            return Ok(None);
+        }
+        let cli_dir = gemini_dir.join("antigravity-cli");
+        if !verify_safe_subdir(&cli_dir, uid)? {
+            return Ok(None);
+        }
+        let conv_candidate = cli_dir.join("conversations");
+        let conv_dir = if verify_safe_subdir(&conv_candidate, uid).unwrap_or(false) {
+            Some(conv_candidate)
+        } else {
+            None
+        };
+        let brain_candidate = cli_dir.join("brain");
+        let brain_dir = if verify_safe_subdir(&brain_candidate, uid).unwrap_or(false) {
+            Some(brain_candidate)
+        } else {
+            None
+        };
+        Ok(Some(Self {
+            uid,
+            cli_dir,
+            conv_dir,
+            brain_dir,
+        }))
+    }
+
+    pub fn stat_summaries(&self) -> (Option<FileStat>, Option<FileStat>) {
+        let db = stat_verified_leaf(
+            &self.cli_dir.join("conversation_summaries.db"),
+            self.uid,
+            MAX_SQLITE_DB_BYTES,
+        );
+        let wal = stat_verified_leaf(
+            &self.cli_dir.join("conversation_summaries.db-wal"),
+            self.uid,
+            MAX_SQLITE_WAL_BYTES,
+        );
+        (db, wal)
+    }
+
+    pub fn open_summaries(&self) -> Option<(VerifiedTelemetryFile, Option<VerifiedTelemetryFile>)> {
+        let db = open_verified_leaf(
+            &self.cli_dir.join("conversation_summaries.db"),
+            self.uid,
+            MAX_SQLITE_DB_BYTES,
+        )?;
+        let wal = open_verified_leaf(
+            &self.cli_dir.join("conversation_summaries.db-wal"),
+            self.uid,
+            MAX_SQLITE_WAL_BYTES,
+        );
+        Some((db, wal))
+    }
+
+    pub fn stat_conv_db(&self, raw_cid: &str) -> Option<(u64, u64)> {
+        let conv_dir = self.conv_dir.as_ref()?;
+        let cid = validate_uuid(raw_cid.trim()).ok()?;
+        stat_verified_leaf(&conv_dir.join(format!("{cid}.db")), self.uid, MAX_CONV_DB_BYTES)
+    }
+
+    pub fn open_conv_db_and_wal(
+        &self,
+        raw_cid: &str,
+    ) -> Option<(VerifiedTelemetryFile, Option<VerifiedTelemetryFile>)> {
+        let conv_dir = self.conv_dir.as_ref()?;
+        let cid = validate_uuid(raw_cid.trim()).ok()?;
+        let db = open_verified_leaf(
+            &conv_dir.join(format!("{cid}.db")),
+            self.uid,
+            MAX_CONV_DB_BYTES,
+        )?;
+        let wal = open_verified_leaf(
+            &conv_dir.join(format!("{cid}.db-wal")),
+            self.uid,
+            MAX_SQLITE_WAL_BYTES,
+        );
+        Some((db, wal))
+    }
+
+    fn resolve_transcript_leaf(&self, raw_cid: &str) -> Option<PathBuf> {
+        let brain_dir = self.brain_dir.as_ref()?;
+        let cid = validate_uuid(raw_cid.trim()).ok()?;
+        let d1 = brain_dir.join(cid);
+        if !verify_safe_subdir(&d1, self.uid).unwrap_or(false) {
+            return None;
+        }
+        let d2 = d1.join(".system_generated");
+        if !verify_safe_subdir(&d2, self.uid).unwrap_or(false) {
+            return None;
+        }
+        let d3 = d2.join("logs");
+        if !verify_safe_subdir(&d3, self.uid).unwrap_or(false) {
+            return None;
+        }
+        Some(d3.join("transcript.jsonl"))
+    }
+
+    pub fn stat_transcript(&self, raw_cid: &str) -> Option<(u64, u64)> {
+        let leaf = self.resolve_transcript_leaf(raw_cid)?;
+        stat_verified_leaf(&leaf, self.uid, MAX_TRANSCRIPT_BYTES)
+    }
+
+    pub fn open_transcript(&self, raw_cid: &str) -> Option<VerifiedTelemetryFile> {
+        let leaf = self.resolve_transcript_leaf(raw_cid)?;
+        open_verified_leaf(&leaf, self.uid, MAX_TRANSCRIPT_BYTES)
+    }
+
+    pub fn open_history(&self) -> Option<VerifiedTelemetryFile> {
+        open_verified_leaf(&self.cli_dir.join("history.jsonl"), self.uid, MAX_HISTORY_BYTES)
+    }
+}
 
 /// Safely open a verified read-only SQLite file (`conversation_summaries.db` or `.db-wal`)
 /// inside `<profile_home>/.gemini/antigravity-cli` with `O_NOFOLLOW`, ownership, hardlink, and size checks.
@@ -1876,7 +2798,6 @@ pub fn copy_to_clipboard(text: &str, real_home: Option<&Path>) -> Result<(), Sec
             "Refusing to copy empty or control-character-tainted text to clipboard".to_string(),
         ));
     }
-
     if let Ok(verified_wl_copy) = verify_safe_executable(Path::new("/usr/bin/wl-copy")) {
         if let (Ok(mut env_map), Ok(empty_cwd)) =
             (build_host_env(real_home), get_safe_empty_workspace(real_home))
