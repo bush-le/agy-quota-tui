@@ -33,13 +33,13 @@ use ratatui::{
 
 use crate::analytics::{
     build_sparkline_chars_mode, compute_overview, compute_structured_coaching_rules,
-    filter_sessions, format_tokens, rollup_sessions_with_thresholds, short_model_name,
+    filter_sessions, format_age, format_tokens, rollup_sessions_with_thresholds, short_model_name,
     AnalyticsOverview, RolledUpSession, RulePriority, TimeWindow,
 };
 use crate::collector::{compute_recommendations, QuotaCollector};
 use crate::models::{
-    format_epoch_hms, now_epoch_secs, safe_fraction, AccountSnapshot, BucketQuota, ProfileSpec,
-    SessionSummary,
+    format_epoch_hms, now_epoch_secs, safe_fraction, AccountSnapshot, BestAccountRecommendation,
+    BucketQuota, ProfileSpec, SessionSummary,
 };
 use crate::profiles::{save_user_preferences, AppConfig, ALLOWED_THEMES};
 use crate::security::{
@@ -266,12 +266,15 @@ pub struct DashboardState {
     pub last_analytics_epoch: f64,
     pub next_analytics_epoch: f64,
     pub inspector_diag: Option<(String, SessionDiagnostics)>,
+    inspector_diag_mtime: u64,
     pub diag_cache: BTreeMap<String, (u64, SessionDiagnostics)>,
     diag_cache_order: VecDeque<String>,
     pub inspector_scroll: u16,
     pub inspector_expanded: bool,
 
     // Memoized derived views (recomputed only on data/filter change, never per frame)
+    pub cached_recommendations: Vec<BestAccountRecommendation>,
+    pub cached_top_profile_ids: BTreeSet<String>,
     pub cached_profile_7d_badges: BTreeMap<String, (String, bool)>,
     pub cached_overview: AnalyticsOverview,
     pub cached_audit_indices: Vec<usize>,
@@ -289,7 +292,7 @@ impl DashboardState {
             }
             snapshots.insert(snap.profile_id.clone(), snap);
         }
-        Self {
+        let mut state = Self {
             profiles,
             next_poll_epoch: now + config.poll_interval as f64,
             next_analytics_epoch: now,
@@ -313,15 +316,34 @@ impl DashboardState {
             analytics_syncing: false,
             last_analytics_epoch: 0.0,
             inspector_diag: None,
+            inspector_diag_mtime: 0,
             diag_cache: BTreeMap::new(),
             diag_cache_order: VecDeque::new(),
             inspector_scroll: 0,
             inspector_expanded: false,
+            cached_recommendations: Vec::new(),
+            cached_top_profile_ids: BTreeSet::new(),
             cached_profile_7d_badges: BTreeMap::new(),
             cached_overview: compute_overview(&[], TimeWindow::D7),
             cached_audit_indices: Vec::new(),
             cached_live_count: 0,
+        };
+        state.recompute_quota_views();
+        state
+    }
+
+    pub fn recompute_quota_views(&mut self) {
+        let ordered = self.ordered_snapshots();
+        let recs = compute_recommendations(&ordered);
+        self.cached_top_profile_ids = recs.iter().map(|r| r.profile_id.clone()).collect();
+        self.cached_recommendations = recs;
+    }
+
+    pub fn update_quota_snapshots(&mut self, results: Vec<AccountSnapshot>) {
+        for snap in results {
+            self.snapshots.insert(snap.profile_id.clone(), snap);
         }
+        self.recompute_quota_views();
     }
 
     /// Recompute derived view caches once after analytics data or filter state changes.
@@ -439,8 +461,7 @@ impl DashboardState {
                     };
                     live_cmp.then_with(|| {
                         sb.effective_last_modified_epoch
-                            .partial_cmp(&sa.effective_last_modified_epoch)
-                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .total_cmp(&sa.effective_last_modified_epoch)
                     })
                 });
             }
@@ -471,6 +492,7 @@ impl DashboardState {
 
     pub fn reset_inspector(&mut self) {
         self.inspector_diag = None;
+        self.inspector_diag_mtime = 0;
         self.inspector_scroll = 0;
     }
 
@@ -560,21 +582,25 @@ impl DashboardState {
     pub fn ensure_selected_diagnostics(&mut self) {
         let Some(sess) = self.selected_audit_session().cloned() else {
             self.inspector_diag = None;
+            self.inspector_diag_mtime = 0;
             return;
         };
         let cid = &sess.root.conversation_id;
         let mtime = sess.root.transcript_mtime;
-        if self
+        let same_cid = self
             .inspector_diag
             .as_ref()
-            .is_some_and(|(cur_cid, _)| cur_cid == cid)
-        {
+            .is_some_and(|(cur_cid, _)| cur_cid == cid);
+        if same_cid && self.inspector_diag_mtime == mtime {
             return;
         }
         if let Some((cached_mtime, cached_diag)) = self.diag_cache.get(cid) {
             if *cached_mtime == mtime {
                 self.inspector_diag = Some((cid.clone(), cached_diag.clone()));
-                self.inspector_scroll = 0;
+                self.inspector_diag_mtime = mtime;
+                if !same_cid {
+                    self.inspector_scroll = 0;
+                }
                 return;
             }
         }
@@ -593,7 +619,10 @@ impl DashboardState {
             .unwrap_or_default();
         self.store_diag_cache(cid.clone(), mtime, diag.clone());
         self.inspector_diag = Some((cid.clone(), diag));
-        self.inspector_scroll = 0;
+        self.inspector_diag_mtime = mtime;
+        if !same_cid {
+            self.inspector_scroll = 0;
+        }
     }
 
     pub fn store_diag_cache(&mut self, cid: String, mtime: u64, diag: SessionDiagnostics) {
@@ -829,22 +858,6 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn format_age_short(epoch: f64, now_epoch: f64) -> String {
-    if epoch <= 0.0 {
-        return "—".to_string();
-    }
-    let diff = (now_epoch - epoch).max(0.0) as i64;
-    if diff < 60 {
-        "<1m".to_string()
-    } else if diff < 3600 {
-        format!("{}m", diff / 60)
-    } else if diff < 86_400 {
-        format!("{}h", diff / 3600)
-    } else {
-        format!("{}d", diff / 86_400)
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_account_card(
     frame: &mut Frame,
@@ -852,7 +865,7 @@ fn render_account_card(
     idx: usize,
     prof: &ProfileSpec,
     snap_opt: Option<&AccountSnapshot>,
-    telemetry_badge: Option<(String, bool)>,
+    telemetry_badge: Option<&(String, bool)>,
     now_epoch: f64,
     only_5h: bool,
     is_best: bool,
@@ -937,7 +950,7 @@ fn render_account_card(
         );
 
     if let Some((t_badge, is_live)) = telemetry_badge {
-        let badge_col = if is_live { pal.best } else { pal.cyan };
+        let badge_col = if *is_live { pal.best } else { pal.cyan };
         block = block.title_bottom(
             Line::from(Span::styled(
                 format!(" {t_badge} "),
@@ -1143,9 +1156,8 @@ fn render_quota_tab(
         .constraints([Constraint::Length(3), Constraint::Min(6)])
         .split(area);
 
-    let ordered = state.ordered_snapshots();
-    let recs = compute_recommendations(&ordered);
-    let top_ids: BTreeSet<String> = recs.iter().map(|r| r.profile_id.clone()).collect();
+    let recs = &state.cached_recommendations;
+    let top_ids = &state.cached_top_profile_ids;
 
     let interval_min = state.config.poll_interval / 60;
     let rem_poll = (state.next_poll_epoch - now_epoch).max(0.0) as u64;
@@ -1165,15 +1177,14 @@ fn render_quota_tab(
         )
     };
 
-    let banner_block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(pal.accent))
-        .style(Style::default().bg(pal.panel_bg).fg(pal.fg))
-        .title(Span::styled(
+    let banner_block = card_block(
+        Span::styled(
             format!(" AGY MULTI-ACCOUNT QUOTA  │  {sync_status} "),
             Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
-        ));
+        ),
+        pal.accent,
+        pal,
+    );
 
     let mut rec_spans = vec![Span::styled(
         " BEST ACCOUNT  >  ",
@@ -1246,7 +1257,7 @@ fn render_quota_tab(
         for (c_idx, prof) in slice.iter().enumerate() {
             let flat_idx = start_idx + c_idx;
             let snap_opt = state.snapshots.get(&prof.id);
-            let t_badge = state.cached_profile_7d_badges.get(&prof.id).cloned();
+            let t_badge = state.cached_profile_7d_badges.get(&prof.id);
             let is_best = top_ids.contains(&prof.id);
             let is_focused = flat_idx == focused_idx;
             let sel_sess_idx = state
@@ -1477,16 +1488,59 @@ fn render_analytics_tab(
         .split(area);
 
     let ov = &state.cached_overview;
+    let waste_pct = if ov.total_tokens == 0 {
+        0.0
+    } else {
+        (ov.total_estimated_waste_tokens as f64 / ov.total_tokens as f64) * 100.0
+    };
+    render_analytics_kpi_banner(frame, chunks[0], state, waste_pct, pal);
+
+    let (top_left, top_right, bot_left, bot_right) = if chunks[1].width >= 96 && chunks[1].height >= 18 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(chunks[1]);
+        let r0 = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(rows[0]);
+        let r1 = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(rows[1]);
+        (r0[0], r0[1], r1[0], r1[1])
+    } else {
+        let stacked = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Percentage(25),
+                Constraint::Percentage(25),
+                Constraint::Percentage(25),
+                Constraint::Percentage(25),
+            ])
+            .split(chunks[1]);
+        (stacked[0], stacked[1], stacked[2], stacked[3])
+    };
+
+    render_where_tokens_go_card(frame, top_left, ov, pal);
+    render_what_to_fix_card(frame, top_right, ov, pal);
+    render_waste_and_cache_card(frame, bot_left, ov, waste_pct, pal);
+    render_habits_and_trend_card(frame, bot_right, ov, pal);
+}
+
+fn render_analytics_kpi_banner(
+    frame: &mut Frame,
+    area: Rect,
+    state: &DashboardState,
+    waste_pct: f64,
+    pal: &ThemePalette,
+) {
+    let ov = &state.cached_overview;
     let prof_label = state.analytics_profile_filter.as_deref().unwrap_or("All");
     let sync_tag = if state.analytics_syncing {
         "Syncing..."
     } else {
         "100% Local · 0 Tokens"
-    };
-    let waste_pct = if ov.total_tokens == 0 {
-        0.0
-    } else {
-        (ov.total_estimated_waste_tokens as f64 / ov.total_tokens as f64) * 100.0
     };
     let err_pct = if ov.tool_calls_total == 0 {
         0.0
@@ -1494,20 +1548,14 @@ fn render_analytics_tab(
         (ov.tool_errors_total as f64 / ov.tool_calls_total as f64) * 100.0
     };
     let score_col = color_for_score(ov.avg_score, pal);
-
-    // 1. Compact 3-line Executive Summary Header
-    let kpi_block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(pal.accent))
-        .style(Style::default().bg(pal.panel_bg).fg(pal.fg))
-        .title(Span::styled(
-            format!(
-                " ANALYTICS · {} · {} · {sync_tag} ",
-                ov.window, prof_label
-            ),
+    let kpi_block = card_block(
+        Span::styled(
+            format!(" ANALYTICS · {} · {} · {sync_tag} ", ov.window, prof_label),
             Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
-        ));
+        ),
+        pal.accent,
+        pal,
+    );
 
     let mut row2 = vec![Span::styled(" Cache Hit ", Style::default().fg(pal.muted))];
     row2.extend(build_bar_spans(ov.cache_hit_pct / 100.0, 12, pal));
@@ -1596,42 +1644,20 @@ fn render_analytics_tab(
             ),
         ]),
     ];
-    frame.render_widget(Paragraph::new(kpi_lines).block(kpi_block), chunks[0]);
+    frame.render_widget(Paragraph::new(kpi_lines).block(kpi_block), area);
+}
 
-    // 2. Clean 2x2 Bordered Card Grid
-    let (top_left, top_right, bot_left, bot_right) = if chunks[1].width >= 96 && chunks[1].height >= 18 {
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(chunks[1]);
-        let r0 = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(rows[0]);
-        let r1 = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(rows[1]);
-        (r0[0], r0[1], r1[0], r1[1])
-    } else {
-        let stacked = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Percentage(25),
-                Constraint::Percentage(25),
-                Constraint::Percentage(25),
-                Constraint::Percentage(25),
-            ])
-            .split(chunks[1]);
-        (stacked[0], stacked[1], stacked[2], stacked[3])
-    };
-
-    // Card 1: Where Tokens Go (aligned columns, % share, color-coded cache %, optional profile strip)
-    let tl_inner_w = top_left.width.saturating_sub(2) as usize;
-    let bar_w = if tl_inner_w >= 62 { 10 } else { 8 };
-    let name_w = tl_inner_w.saturating_sub(bar_w + 27).clamp(12, 28);
+fn render_where_tokens_go_card(
+    frame: &mut Frame,
+    area: Rect,
+    ov: &AnalyticsOverview,
+    pal: &ThemePalette,
+) {
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let bar_w = if inner_w >= 62 { 10 } else { 8 };
+    let name_w = inner_w.saturating_sub(bar_w + 27).clamp(12, 28);
     let total_tok_denom = ov.total_tokens.max(1);
-    let mut tl_lines: Vec<Line<'static>> = vec![Line::from(vec![
+    let mut lines: Vec<Line<'static>> = vec![Line::from(vec![
         Span::styled(
             pad_group_name(" TOP MODELS", name_w + bar_w + 3),
             Style::default().fg(pal.purple).add_modifier(Modifier::BOLD),
@@ -1642,7 +1668,7 @@ fn render_analytics_tab(
         ),
     ])];
     if ov.by_model.is_empty() {
-        tl_lines.push(Line::from(Span::styled(
+        lines.push(Line::from(Span::styled(
             "  No model data in this window.",
             Style::default().fg(pal.muted),
         )));
@@ -1682,11 +1708,11 @@ fn render_analytics_tab(
                     .fg(color_for_cache_pct(g.cache_hit_pct, pal))
                     .add_modifier(Modifier::BOLD),
             ));
-            tl_lines.push(Line::from(row));
+            lines.push(Line::from(row));
         }
     }
-    tl_lines.push(Line::from(""));
-    tl_lines.push(Line::from(vec![
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
         Span::styled(
             pad_group_name(" TOP PROJECTS", name_w + bar_w + 3),
             Style::default().fg(pal.purple).add_modifier(Modifier::BOLD),
@@ -1719,10 +1745,13 @@ fn render_analytics_tab(
             ),
             Style::default().fg(pal.muted),
         ));
-        tl_lines.push(Line::from(row));
+        lines.push(Line::from(row));
     }
-    if ov.by_profile.len() >= 2 && top_left.height >= 13 && tl_lines.len() + 2 <= top_left.height.saturating_sub(2) as usize {
-        tl_lines.push(Line::from(""));
+    if ov.by_profile.len() >= 2
+        && area.height >= 13
+        && lines.len() + 2 <= area.height.saturating_sub(2) as usize
+    {
+        lines.push(Line::from(""));
         let mut p_spans = vec![Span::styled(
             " PROFILES  ",
             Style::default().fg(pal.purple).add_modifier(Modifier::BOLD),
@@ -1740,9 +1769,9 @@ fn render_analytics_tab(
                 Style::default().fg(color_for_cache_pct(p.cache_hit_pct, pal)),
             ));
         }
-        tl_lines.push(Line::from(p_spans));
+        lines.push(Line::from(p_spans));
     }
-    let tl_block = card_block(
+    let block = card_block(
         Span::styled(
             " Where Tokens Go ",
             Style::default().fg(pal.cyan).add_modifier(Modifier::BOLD),
@@ -1750,13 +1779,19 @@ fn render_analytics_tab(
         pal.muted,
         pal,
     );
-    frame.render_widget(Paragraph::new(tl_lines).block(tl_block), top_left);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
 
-    // Card 2: What to Fix First (priority pill badge + plain-English headline + indented action)
-    let mut tr_lines: Vec<Line<'static>> = Vec::new();
+fn render_what_to_fix_card(
+    frame: &mut Frame,
+    area: Rect,
+    ov: &AnalyticsOverview,
+    pal: &ThemePalette,
+) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
     for (idx, rule) in compute_structured_coaching_rules(ov).iter().enumerate() {
         if idx > 0 {
-            tr_lines.push(Line::from(""));
+            lines.push(Line::from(""));
         }
         let (badge, b_col) = match rule.priority {
             RulePriority::High => (" ● HIGH ", pal.crit),
@@ -1764,7 +1799,7 @@ fn render_analytics_tab(
             RulePriority::Low => (" · LOW  ", pal.cyan),
             RulePriority::Ok => (" ✓ OK   ", pal.best),
         };
-        tr_lines.push(Line::from(vec![
+        lines.push(Line::from(vec![
             Span::raw(" "),
             Span::styled(
                 badge,
@@ -1779,12 +1814,12 @@ fn render_analytics_tab(
                 Style::default().fg(pal.fg).add_modifier(Modifier::BOLD),
             ),
         ]));
-        tr_lines.push(Line::from(vec![
+        lines.push(Line::from(vec![
             Span::styled("          → ", Style::default().fg(pal.best)),
             Span::styled(rule.action.clone(), Style::default().fg(pal.best)),
         ]));
     }
-    let tr_block = card_block(
+    let block = card_block(
         Span::styled(
             " What to Fix First ",
             Style::default().fg(pal.warn).add_modifier(Modifier::BOLD),
@@ -1793,16 +1828,21 @@ fn render_analytics_tab(
         pal,
     );
     frame.render_widget(
-        Paragraph::new(tr_lines)
-            .block(tr_block)
-            .wrap(Wrap { trim: false }),
-        top_right,
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
+        area,
     );
+}
 
-    // Card 3: Waste & Why Cache Dropped (aligned 3-row breakdown, zero clipping, clear fix hints)
-    let mut bl_lines: Vec<Line<'static>> = Vec::new();
-    let bl_inner_w = bot_left.width.saturating_sub(2) as usize;
-    let bl_bar_w = bl_inner_w.saturating_sub(34).clamp(12, 28);
+fn render_waste_and_cache_card(
+    frame: &mut Frame,
+    area: Rect,
+    ov: &AnalyticsOverview,
+    waste_pct: f64,
+    pal: &ThemePalette,
+) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let bar_w = inner_w.saturating_sub(34).clamp(12, 28);
     if ov.total_estimated_waste_tokens > 0 {
         let mut w_row = vec![Span::styled(
             " Waste ",
@@ -1812,7 +1852,7 @@ fn render_analytics_tab(
             ov.wasted_bloat_replay_tokens,
             ov.wasted_cache_miss_tokens,
             ov.wasted_error_loop_tokens,
-            bl_bar_w,
+            bar_w,
             pal,
         ));
         w_row.push(Span::styled(
@@ -1823,13 +1863,13 @@ fn render_analytics_tab(
             ),
             Style::default().fg(pal.crit).add_modifier(Modifier::BOLD),
         ));
-        bl_lines.push(Line::from(w_row));
+        lines.push(Line::from(w_row));
         let w_tot = ov
             .wasted_bloat_replay_tokens
             .saturating_add(ov.wasted_cache_miss_tokens)
             .saturating_add(ov.wasted_error_loop_tokens)
             .max(1);
-        let show_why = bl_inner_w >= 62;
+        let show_why = inner_w >= 62;
         for (lbl, tok, col, desc) in [
             ("Long threads (>200K)", ov.wasted_bloat_replay_tokens, pal.crit, "re-sending history"),
             ("Cache misses", ov.wasted_cache_miss_tokens, pal.warn, "evicted prefix"),
@@ -1850,27 +1890,24 @@ fn render_analytics_tab(
                 ),
             ];
             if show_why {
-                spans.push(Span::styled(
-                    format!("  {desc}"),
-                    Style::default().fg(pal.muted),
-                ));
+                spans.push(Span::styled(format!("  {desc}"), Style::default().fg(pal.muted)));
             }
-            bl_lines.push(Line::from(spans));
+            lines.push(Line::from(spans));
         }
     } else {
-        bl_lines.push(Line::from(Span::styled(
+        lines.push(Line::from(Span::styled(
             " No significant waste detected in this window.",
             Style::default().fg(pal.best),
         )));
     }
 
-    bl_lines.push(Line::from(""));
+    lines.push(Line::from(""));
     let total_cb = ov
         .cache_breaks_idle
         .saturating_add(ov.cache_breaks_model_switch)
         .saturating_add(ov.cache_breaks_compaction)
         .saturating_add(ov.cache_breaks_other);
-    bl_lines.push(Line::from(Span::styled(
+    lines.push(Line::from(Span::styled(
         format!(
             " WHY CACHE DROPPED ({total_cb}x · -{} re-sent)",
             format_tokens(ov.wasted_cache_miss_tokens)
@@ -1884,7 +1921,7 @@ fn render_analytics_tab(
         .max(ov.cache_breaks_other)
         .max(1);
     let denom_cb = total_cb.max(1) as f64;
-    let show_fix = bl_inner_w >= 54;
+    let show_fix = inner_w >= 54;
     for (lbl, cnt, col, fix_note, note_col) in [
         ("Idle >5m", ov.cache_breaks_idle, pal.warn, "fix: /clear", pal.warn),
         ("Model switch", ov.cache_breaks_model_switch, pal.crit, "fix: 1 model", pal.crit),
@@ -1913,9 +1950,9 @@ fn render_analytics_tab(
                 Style::default().fg(note_col),
             ));
         }
-        bl_lines.push(Line::from(row));
+        lines.push(Line::from(row));
     }
-    let bl_block = card_block(
+    let block = card_block(
         Span::styled(
             " Waste & Why Cache Dropped ",
             Style::default().fg(pal.warn).add_modifier(Modifier::BOLD),
@@ -1923,13 +1960,19 @@ fn render_analytics_tab(
         pal.muted,
         pal,
     );
-    frame.render_widget(Paragraph::new(bl_lines).block(bl_block), bot_left);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
 
-    // Card 4: Habits & 7-Day Trend (aligned plain-English health rows + MM-DD trend with color cache %)
-    let br_inner_w = bot_right.width.saturating_sub(2) as usize;
-    let show_verdict = br_inner_w >= 58;
+fn render_habits_and_trend_card(
+    frame: &mut Frame,
+    area: Rect,
+    ov: &AnalyticsOverview,
+    pal: &ThemePalette,
+) {
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let show_verdict = inner_w >= 58;
     let tot_s = ov.root_sessions.max(1) as f64;
-    let mut br_lines: Vec<Line<'static>> = vec![Line::from(Span::styled(
+    let mut lines: Vec<Line<'static>> = vec![Line::from(Span::styled(
         format!(" PROMPTING HEALTH ({} sessions)", ov.root_sessions),
         Style::default().fg(pal.purple).add_modifier(Modifier::BOLD),
     ))];
@@ -1939,7 +1982,7 @@ fn render_analytics_tab(
     } else {
         ("✓", pal.best)
     };
-    br_lines.push(Line::from(vec![
+    lines.push(Line::from(vec![
         Span::styled(
             format!(" {open_icon} "),
             Style::default().fg(open_col).add_modifier(Modifier::BOLD),
@@ -2005,15 +2048,15 @@ fn render_analytics_tab(
                 Style::default().fg(pal.muted),
             ));
         }
-        br_lines.push(Line::from(row));
+        lines.push(Line::from(row));
     }
 
-    br_lines.push(Line::from(""));
-    br_lines.push(Line::from(Span::styled(
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
         " DAILY TREND (Last 7 days)",
         Style::default().fg(pal.cyan).add_modifier(Modifier::BOLD),
     )));
-    let max_days = bot_right.height.saturating_sub(9) as usize;
+    let max_days = area.height.saturating_sub(9) as usize;
     let show_days = max_days.clamp(3, 7);
     let start = ov.daily.len().saturating_sub(show_days);
     let max_tok = ov.daily[start..]
@@ -2028,7 +2071,7 @@ fn render_analytics_tab(
             .round()
             .max(1.0) as usize;
         let b = blen.min(12);
-        br_lines.push(Line::from(vec![
+        lines.push(Line::from(vec![
             Span::styled(
                 format!(" {short_date}  {:>7} ", format_tokens(d.total_tokens)),
                 Style::default().fg(pal.fg),
@@ -2049,7 +2092,7 @@ fn render_analytics_tab(
             ),
         ]));
     }
-    let br_block = card_block(
+    let block = card_block(
         Span::styled(
             " Habits & 7-Day Trend ",
             Style::default().fg(pal.cyan).add_modifier(Modifier::BOLD),
@@ -2057,7 +2100,7 @@ fn render_analytics_tab(
         pal.muted,
         pal,
     );
-    frame.render_widget(Paragraph::new(br_lines).block(br_block), bot_right);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn build_cache_breaks_lines(
@@ -2761,7 +2804,7 @@ fn render_sessions_tab(
                         format!(
                             " {:>7} {:>4}  ",
                             format_tokens(s.combined_total_tokens),
-                            format_age_short(s.effective_last_modified_epoch, now_epoch),
+                            format_age(s.effective_last_modified_epoch, now_epoch),
                         ),
                         Style::default().fg(pal.fg).bg(row_bg),
                     ),
@@ -2790,7 +2833,7 @@ fn render_sessions_tab(
                         format!(
                             "{} {:>4} {} {} ",
                             pad_group_name(s.short_id(), 8),
-                            format_age_short(s.effective_last_modified_epoch, now_epoch),
+                            format_age(s.effective_last_modified_epoch, now_epoch),
                             pad_group_name(&s.root.profile_id, 5),
                             pad_group_name(&s.root.project_name, 16),
                         ),
@@ -3330,9 +3373,7 @@ pub fn run_live_tui(collector: &Arc<QuotaCollector>, config: AppConfig) -> io::R
 
     loop {
         while let Ok(results) = quota_rx.try_recv() {
-            for snap in results {
-                state.snapshots.insert(snap.profile_id.clone(), snap);
-            }
+            state.update_quota_snapshots(results);
             state.last_sync_epoch = now_epoch_secs();
             state.next_poll_epoch = state.last_sync_epoch + state.config.poll_interval as f64;
             state.is_syncing = quota_sync_flag.load(Ordering::SeqCst);

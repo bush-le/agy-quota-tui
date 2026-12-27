@@ -361,8 +361,7 @@ pub fn run_cli() -> i32 {
                     SessionSort::Recent => {
                         filtered.sort_by(|a, b| {
                             b.effective_last_modified_epoch
-                                .partial_cmp(&a.effective_last_modified_epoch)
-                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .total_cmp(&a.effective_last_modified_epoch)
                         });
                     }
                     SessionSort::Score => {

@@ -240,11 +240,6 @@ fn natural_sort_key(name: &str) -> (u64, String) {
     (9999, name.to_string())
 }
 
-/// Auto-discover host and isolated Antigravity profiles without hardcoded usernames or paths.
-pub fn discover_profiles(real_home: Option<&Path>) -> Result<Vec<ProfileSpec>, SecurityError> {
-    discover_profiles_fast(real_home, true)
-}
-
 /// Fast profile discovery with optional container probing.
 /// When `probe_containers` is `false`, skips spawning `/usr/bin/toolbox` and `/usr/bin/distrobox`
 /// (saving ~80ms and ~45MB RSS for read-only local telemetry and cached snapshot commands).

@@ -101,13 +101,6 @@ impl SessionDiagnosticCounters {
             && self.raw_error_paste_turns == 0
     }
 
-    pub fn total_cache_breaks(&self) -> u32 {
-        self.cache_breaks_idle
-            .saturating_add(self.cache_breaks_model_switch)
-            .saturating_add(self.cache_breaks_compaction)
-            .saturating_add(self.cache_breaks_other)
-    }
-
     pub fn total_estimated_waste(&self) -> u64 {
         self.wasted_cache_miss_tokens
             .saturating_add(self.wasted_bloat_replay_tokens)
@@ -364,18 +357,6 @@ fn load_gen_metadata_with_dirs(dirs: &VerifiedTelemetryDirs, cid: &str) -> Vec<G
     entries
 }
 
-/// Read all decodable `gen_metadata` entries from `<profile_home>/.gemini/antigravity-cli/conversations/<cid>.db`.
-pub fn load_gen_metadata(
-    profile_home: &Path,
-    cid: &str,
-    real_home: Option<&Path>,
-) -> Vec<GenMetaEntry> {
-    let Ok(Some(dirs)) = VerifiedTelemetryDirs::open(profile_home, real_home) else {
-        return Vec::new();
-    };
-    load_gen_metadata_with_dirs(&dirs, cid)
-}
-
 /// Conversation metadata from `conversation_summaries.db` (includes subagents).
 #[derive(Debug, Clone)]
 pub struct ConversationMeta {
@@ -519,17 +500,6 @@ fn load_all_conversation_metas_with_dirs(
     metas
 }
 
-/// Load all conversation summary rows (including subagents) for a single profile.
-pub fn load_all_conversation_metas(
-    profile_home: &Path,
-    real_home: Option<&Path>,
-) -> Vec<ConversationMeta> {
-    let Ok(Some(dirs)) = VerifiedTelemetryDirs::open(profile_home, real_home) else {
-        return Vec::new();
-    };
-    load_all_conversation_metas_with_dirs(&dirs, real_home)
-}
-
 fn parse_leading_slash_cmd(text: &str) -> Option<String> {
     let trimmed = text.trim_start();
     let rest = trimmed.strip_prefix('/')?;
@@ -604,17 +574,6 @@ fn load_history_slash_commands_with_dirs(
         }
     }
     map
-}
-
-/// Stream `history.jsonl` and collect validated slash commands mapped by `conversationId`.
-pub fn load_history_slash_commands(
-    profile_home: &Path,
-    real_home: Option<&Path>,
-) -> BTreeMap<String, Vec<String>> {
-    let Ok(Some(dirs)) = VerifiedTelemetryDirs::open(profile_home, real_home) else {
-        return BTreeMap::new();
-    };
-    load_history_slash_commands_with_dirs(&dirs)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -763,15 +722,6 @@ impl SessionMetrics {
         self.input_tokens
             .saturating_add(self.cache_read_tokens)
             .saturating_add(self.output_tokens)
-    }
-
-    pub fn cache_hit_ratio(&self) -> f64 {
-        let denom = self.total_prompt_tokens();
-        if denom == 0 {
-            0.0
-        } else {
-            (self.cache_read_tokens as f64 / denom as f64).clamp(0.0, 1.0)
-        }
     }
 
     pub fn primary_model(&self) -> Option<&str> {
@@ -1824,11 +1774,7 @@ pub fn collect_all_profile_sessions_with_store(
                     prof_cached.sort_by(|a, b| {
                         b.is_running
                             .cmp(&a.is_running)
-                            .then_with(|| {
-                                b.last_modified_epoch
-                                    .partial_cmp(&a.last_modified_epoch)
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                            })
+                            .then_with(|| b.last_modified_epoch.total_cmp(&a.last_modified_epoch))
                     });
                     let mut fast_ok = true;
                     for (idx, s) in prof_cached.iter().enumerate() {

@@ -396,8 +396,7 @@ fn redact_emails(input: &str) -> String {
             && domain_part
                 .rsplit('.')
                 .next()
-                .map(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
-                .unwrap_or(false);
+                .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()));
 
         if valid_email {
             out.push_str(&before[..before.len() - local_bytes]);
@@ -1614,41 +1613,34 @@ fn atomic_write_in_dir(dir_path: &Path, filename: &str, bytes: &[u8]) -> Result<
     Ok(target)
 }
 
-/// Safely read raw bytes from a validated `0700` directory with `O_NOFOLLOW`, ownership, `nlink == 1`, and size cap.
-pub fn safe_read_bytes(
-    dir_path: &Path,
-    filename: &str,
+/// Single-source verified read-only opener for regular files:
+/// enforces `lstat` non-symlink/regular/UID/mode checks, `O_NOFOLLOW` open,
+/// and `fstat` regular/UID/`nlink == 1`/mode/`max_bytes` checks.
+fn open_verified_regular_file(
+    target: &Path,
+    uid: u32,
     max_bytes: u64,
-) -> Result<Option<Vec<u8>>, SecurityError> {
-    if validate_json_filename(filename).is_err() && validate_jsonl_filename(filename).is_err() {
-        return Err(SecurityError(format!(
-            "Unsafe filename (must end with .json or .jsonl): {filename}"
-        )));
-    }
-    let safe_dir = ensure_private_dir(dir_path, 0o700)?;
-    let target = safe_dir.join(filename);
-    let uid = current_uid()?;
-
-    let lst = match fs::symlink_metadata(&target) {
+    kind_label: &str,
+) -> Result<Option<(File, u64, u64)>, SecurityError> {
+    let lst = match fs::symlink_metadata(target) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(SecurityError(format!(
-                "Cannot lstat {}: {e}",
+                "Cannot lstat {kind_label} {}: {e}",
                 target.display()
             )))
         }
     };
-
     if lst.file_type().is_symlink() {
         return Err(SecurityError(format!(
-            "Refusing to read symlinked file: {}",
+            "Refusing to read symlinked {kind_label}: {}",
             target.display()
         )));
     }
     if !lst.file_type().is_file() {
         return Err(SecurityError(format!(
-            "Refusing to read non-regular file: {}",
+            "Refusing to read non-regular {kind_label}: {}",
             target.display()
         )));
     }
@@ -1666,40 +1658,43 @@ pub fn safe_read_bytes(
         )));
     }
 
-    let file: File = match OpenOptions::new()
+    let file = match OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW_FLAG)
-        .open(&target)
+        .open(target)
     {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(SecurityError(format!(
-                "Cannot open {} (symlink or permission error): {e}",
+                "Cannot open {kind_label} {} (symlink or permission error): {e}",
                 target.display()
             )))
         }
     };
 
-    let fst = file
-        .metadata()
-        .map_err(|e| SecurityError(format!("fstat failed on {}: {e}", target.display())))?;
+    let fst = file.metadata().map_err(|e| {
+        SecurityError(format!(
+            "fstat failed on {kind_label} {}: {e}",
+            target.display()
+        ))
+    })?;
     if !fst.file_type().is_file() || fst.uid() != uid {
         return Err(SecurityError(format!(
-            "File descriptor validation failed for {}",
+            "File descriptor validation failed for {kind_label} {}",
             target.display()
         )));
     }
-    if fst.nlink() > 1 {
+    if fst.nlink() != 1 {
         return Err(SecurityError(format!(
-            "Refusing to read hardlinked file (nlink={}): {}",
+            "Refusing to read hardlinked {kind_label} (nlink={}): {}",
             fst.nlink(),
             target.display()
         )));
     }
     if (fst.mode() & 0o022) != 0 {
         return Err(SecurityError(format!(
-            "File descriptor for {} is group/world-writable",
+            "File descriptor for {kind_label} {} is group/world-writable",
             target.display()
         )));
     }
@@ -1711,7 +1706,29 @@ pub fn safe_read_bytes(
         )));
     }
 
-    let mut buf = Vec::with_capacity((fst.len() as usize).min(max_bytes as usize));
+    Ok(Some((file, fst.len(), meta_mtime_secs(&fst))))
+}
+
+/// Safely read raw bytes from a validated `0700` directory with `O_NOFOLLOW`, ownership, `nlink == 1`, and size cap.
+pub fn safe_read_bytes(
+    dir_path: &Path,
+    filename: &str,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, SecurityError> {
+    if validate_json_filename(filename).is_err() && validate_jsonl_filename(filename).is_err() {
+        return Err(SecurityError(format!(
+            "Unsafe filename (must end with .json or .jsonl): {filename}"
+        )));
+    }
+    let safe_dir = ensure_private_dir(dir_path, 0o700)?;
+    let target = safe_dir.join(filename);
+    let uid = current_uid()?;
+
+    let Some((file, file_len, _)) = open_verified_regular_file(&target, uid, max_bytes, "file")?
+    else {
+        return Ok(None);
+    };
+    let mut buf = Vec::with_capacity((file_len as usize).min(max_bytes as usize));
     file.take(max_bytes + 1)
         .read_to_end(&mut buf)
         .map_err(|e| SecurityError(format!("Error reading {}: {e}", target.display())))?;
@@ -1731,103 +1748,10 @@ pub fn safe_read_json(
     max_bytes: u64,
 ) -> Result<Option<serde_json::Value>, SecurityError> {
     validate_json_filename(filename)?;
-    let safe_dir = ensure_private_dir(dir_path, 0o700)?;
-    let target = safe_dir.join(filename);
-    let uid = current_uid()?;
-
-    let lst = match fs::symlink_metadata(&target) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(SecurityError(format!(
-                "Cannot lstat {}: {e}",
-                target.display()
-            )))
-        }
+    let Some(buf) = safe_read_bytes(dir_path, filename, max_bytes)? else {
+        return Ok(None);
     };
-
-    if lst.file_type().is_symlink() {
-        return Err(SecurityError(format!(
-            "Refusing to read symlinked file: {}",
-            target.display()
-        )));
-    }
-    if !lst.file_type().is_file() {
-        return Err(SecurityError(format!(
-            "Refusing to read non-regular file: {}",
-            target.display()
-        )));
-    }
-    if lst.uid() != uid {
-        return Err(SecurityError(format!(
-            "File {} owned by untrusted UID {}",
-            target.display(),
-            lst.uid()
-        )));
-    }
-    if (lst.mode() & 0o022) != 0 {
-        return Err(SecurityError(format!(
-            "File {} is group/world-writable",
-            target.display()
-        )));
-    }
-
-    let file: File = match OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW_FLAG)
-        .open(&target)
-    {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(SecurityError(format!(
-                "Cannot open {} (symlink or permission error): {e}",
-                target.display()
-            )))
-        }
-    };
-
-    let fst = file
-        .metadata()
-        .map_err(|e| SecurityError(format!("fstat failed on {}: {e}", target.display())))?;
-    if !fst.file_type().is_file() || fst.uid() != uid {
-        return Err(SecurityError(format!(
-            "File descriptor validation failed for {}",
-            target.display()
-        )));
-    }
-    if fst.nlink() > 1 {
-        return Err(SecurityError(format!(
-            "Refusing to read hardlinked file (nlink={}): {}",
-            fst.nlink(),
-            target.display()
-        )));
-    }
-    if (fst.mode() & 0o022) != 0 {
-        return Err(SecurityError(format!(
-            "File descriptor for {} is group/world-writable",
-            target.display()
-        )));
-    }
-    if fst.len() > max_bytes {
-        return Err(SecurityError(format!(
-            "File {} exceeds maximum allowed size ({} > {max_bytes})",
-            target.display(),
-            fst.len()
-        )));
-    }
-
-    let mut buf = Vec::with_capacity((fst.len() as usize).min(max_bytes as usize));
-    file.take(max_bytes + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| SecurityError(format!("Error reading {}: {e}", target.display())))?;
-    if buf.len() as u64 > max_bytes {
-        return Err(SecurityError(format!(
-            "File {} read exceeded {max_bytes} bytes",
-            target.display()
-        )));
-    }
-
+    let target = dir_path.join(filename);
     let val: serde_json::Value = serde_json::from_slice(&buf)
         .map_err(|e| SecurityError(format!("Corrupted JSON in {}: {e}", target.display())))?;
     if !val.is_object() {
@@ -1836,7 +1760,6 @@ pub fn safe_read_json(
             target.display()
         )));
     }
-
     Ok(Some(val))
 }
 
@@ -2014,95 +1937,15 @@ pub fn open_verified_telemetry_file(
     else {
         return Ok(None);
     };
-
-    let lst = match fs::symlink_metadata(&target) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(SecurityError(format!(
-                "Cannot lstat telemetry file {}: {e}",
-                target.display()
-            )))
-        }
+    let Some((file, len, mtime_secs)) =
+        open_verified_regular_file(&target, uid, max_bytes, "telemetry file")?
+    else {
+        return Ok(None);
     };
-    if lst.file_type().is_symlink() {
-        return Err(SecurityError(format!(
-            "Refusing to read symlinked telemetry file: {}",
-            target.display()
-        )));
-    }
-    if !lst.file_type().is_file() {
-        return Err(SecurityError(format!(
-            "Refusing to read non-regular telemetry file: {}",
-            target.display()
-        )));
-    }
-    if lst.uid() != uid {
-        return Err(SecurityError(format!(
-            "Telemetry file {} owned by untrusted UID {}",
-            target.display(),
-            lst.uid()
-        )));
-    }
-    if (lst.mode() & 0o022) != 0 {
-        return Err(SecurityError(format!(
-            "Telemetry file {} is group/world-writable",
-            target.display()
-        )));
-    }
-
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW_FLAG)
-        .open(&target)
-    {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(SecurityError(format!(
-                "Cannot open telemetry file {}: {e}",
-                target.display()
-            )))
-        }
-    };
-
-    let fst = file.metadata().map_err(|e| {
-        SecurityError(format!(
-            "fstat failed on telemetry file {}: {e}",
-            target.display()
-        ))
-    })?;
-    if !fst.file_type().is_file() || fst.uid() != uid {
-        return Err(SecurityError(format!(
-            "Telemetry file descriptor validation failed for {}",
-            target.display()
-        )));
-    }
-    if fst.nlink() != 1 {
-        return Err(SecurityError(format!(
-            "Refusing to read hardlinked telemetry file (nlink={}): {}",
-            fst.nlink(),
-            target.display()
-        )));
-    }
-    if (fst.mode() & 0o022) != 0 {
-        return Err(SecurityError(format!(
-            "Telemetry file descriptor for {} is group/world-writable",
-            target.display()
-        )));
-    }
-    if fst.len() > max_bytes {
-        return Err(SecurityError(format!(
-            "Telemetry file {} exceeds maximum allowed size ({} > {max_bytes})",
-            target.display(),
-            fst.len()
-        )));
-    }
-
     Ok(Some(VerifiedTelemetryFile {
         file,
-        len: fst.len(),
-        mtime_secs: meta_mtime_secs(&fst),
+        len,
+        mtime_secs,
     }))
 }
 
@@ -2328,142 +2171,25 @@ pub fn open_verified_sqlite_file(
     max_bytes: u64,
     real_home: Option<&Path>,
 ) -> Result<Option<(File, u64)>, SecurityError> {
-    if filename != "conversation_summaries.db" && filename != "conversation_summaries.db-wal" {
-        return Err(SecurityError(format!(
-            "Disallowed SQLite filename: {filename}"
-        )));
-    }
-
-    let verified_home = verify_safe_home_dir(profile_home, real_home)?;
-    let uid = current_uid()?;
-
-    let gemini_dir = verified_home.join(".gemini");
-    let cli_dir = gemini_dir.join("antigravity-cli");
-    for anc in [&gemini_dir, &cli_dir] {
-        let lst = match fs::symlink_metadata(anc) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(SecurityError(format!(
-                    "Cannot lstat CLI directory {}: {e}",
-                    anc.display()
-                )))
-            }
-        };
-        if lst.file_type().is_symlink() {
+    let kind = match filename {
+        "conversation_summaries.db" => TelemetryFileKind::ConversationSummariesDb,
+        "conversation_summaries.db-wal" => TelemetryFileKind::ConversationSummariesWal,
+        _ => {
             return Err(SecurityError(format!(
-                "Refusing symlinked CLI directory: {}",
-                anc.display()
-            )));
-        }
-        if !lst.file_type().is_dir() {
-            return Err(SecurityError(format!(
-                "CLI path is not a directory: {}",
-                anc.display()
-            )));
-        }
-        if lst.uid() != uid {
-            return Err(SecurityError(format!(
-                "CLI directory {} owned by untrusted UID {}",
-                anc.display(),
-                lst.uid()
-            )));
-        }
-        if (lst.mode() & 0o022) != 0 {
-            return Err(SecurityError(format!(
-                "CLI directory {} is group/world-writable",
-                anc.display()
-            )));
-        }
-    }
-
-    let target = cli_dir.join(filename);
-    let lst = match fs::symlink_metadata(&target) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(SecurityError(format!(
-                "Cannot lstat SQLite file {}: {e}",
-                target.display()
+                "Disallowed SQLite filename: {filename}"
             )))
         }
     };
-
-    if lst.file_type().is_symlink() {
-        return Err(SecurityError(format!(
-            "Refusing to read symlinked SQLite file: {}",
-            target.display()
-        )));
-    }
-    if !lst.file_type().is_file() {
-        return Err(SecurityError(format!(
-            "Refusing to read non-regular SQLite file: {}",
-            target.display()
-        )));
-    }
-    if lst.uid() != uid {
-        return Err(SecurityError(format!(
-            "SQLite file {} owned by untrusted UID {}",
-            target.display(),
-            lst.uid()
-        )));
-    }
-    if (lst.mode() & 0o022) != 0 {
-        return Err(SecurityError(format!(
-            "SQLite file {} is group/world-writable",
-            target.display()
-        )));
-    }
-
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW_FLAG)
-        .open(&target)
-    {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(SecurityError(format!(
-                "Cannot open SQLite file {}: {e}",
-                target.display()
-            )))
-        }
+    let Some((target, uid, resolved_max)) = resolve_telemetry_target(profile_home, kind, real_home)?
+    else {
+        return Ok(None);
     };
-
-    let fst = file.metadata().map_err(|e| {
-        SecurityError(format!(
-            "fstat failed on SQLite file {}: {e}",
-            target.display()
-        ))
-    })?;
-    if !fst.file_type().is_file() || fst.uid() != uid {
-        return Err(SecurityError(format!(
-            "SQLite file descriptor validation failed for {}",
-            target.display()
-        )));
-    }
-    if fst.nlink() != 1 {
-        return Err(SecurityError(format!(
-            "Refusing to read hardlinked SQLite file (nlink={}): {}",
-            fst.nlink(),
-            target.display()
-        )));
-    }
-    if (fst.mode() & 0o022) != 0 {
-        return Err(SecurityError(format!(
-            "SQLite file descriptor for {} is group/world-writable",
-            target.display()
-        )));
-    }
-    if fst.len() > max_bytes {
-        return Err(SecurityError(format!(
-            "SQLite file {} exceeds maximum allowed size ({} > {max_bytes})",
-            target.display(),
-            fst.len()
-        )));
-    }
-
-    Ok(Some((file, fst.len())))
+    let cap = resolved_max.min(max_bytes);
+    let Some((file, len, _)) = open_verified_regular_file(&target, uid, cap, "SQLite file")?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((file, len)))
 }
 
 fn decode_hex_nibble(b: u8) -> Option<u8> {

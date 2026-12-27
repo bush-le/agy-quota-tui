@@ -126,10 +126,6 @@ impl RolledUpSession {
     pub fn is_flagged(&self) -> bool {
         !self.evaluation.flags.is_empty()
     }
-
-    pub fn estimated_waste_tokens(&self) -> u64 {
-        self.combined_signals.total_estimated_waste()
-    }
 }
 
 pub fn score_to_grade(score: u8) -> char {
@@ -597,8 +593,7 @@ pub fn rollup_sessions_with_thresholds(
 
     rolled.sort_by(|a, b| {
         b.effective_last_modified_epoch
-            .partial_cmp(&a.effective_last_modified_epoch)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&a.effective_last_modified_epoch)
     });
     rolled
 }
@@ -734,9 +729,10 @@ fn finalize_group_totals(map: BTreeMap<String, GroupTotals>) -> Vec<GroupTotals>
 
 fn epoch_to_local_date(epoch: f64) -> String {
     let secs = epoch.trunc() as i64;
-    DateTime::<Utc>::from_timestamp(secs, 0)
-        .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| "unknown".to_string())
+    DateTime::<Utc>::from_timestamp(secs, 0).map_or_else(
+        || "unknown".to_string(),
+        |dt| dt.with_timezone(&Local).format("%Y-%m-%d").to_string(),
+    )
 }
 
 pub fn compute_overview(
@@ -1245,7 +1241,7 @@ fn render_pct_bar(pct: f64, width: usize, pal: &AnsiPalette) -> String {
     )
 }
 
-fn format_age(epoch: f64, now_epoch: f64) -> String {
+pub fn format_age(epoch: f64, now_epoch: f64) -> String {
     if epoch <= 0.0 {
         return "—".to_string();
     }

@@ -265,8 +265,11 @@ fn run_bounded_subprocess(
     clean_env: &std::collections::BTreeMap<String, String>,
     empty_cwd: &Path,
 ) -> Result<(std::process::ExitStatus, String, String), String> {
-    let mut child = Command::new(&argv[0])
-        .args(&argv[1..])
+    let Some((prog, rest)) = argv.split_first() else {
+        return Err("Empty command".to_string());
+    };
+    let mut child = Command::new(prog)
+        .args(rest)
         .current_dir(empty_cwd)
         .env_clear()
         .envs(clean_env)
@@ -303,7 +306,10 @@ fn run_bounded_subprocess(
             Ok(None) => {
                 if start.elapsed() >= SUBPROCESS_TIMEOUT {
                     kill_process_group(&mut child);
-                    break Err("Timeout querying CLI (>30s)".to_string());
+                    break Err(format!(
+                        "Timeout querying CLI (>{}s)",
+                        SUBPROCESS_TIMEOUT.as_secs()
+                    ));
                 }
                 thread::sleep(Duration::from_millis(25));
             }
@@ -695,11 +701,7 @@ pub fn load_profile_recent_sessions(
         });
     });
 
-    sessions.sort_by(|a, b| {
-        b.last_modified_epoch
-            .partial_cmp(&a.last_modified_epoch)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    sessions.sort_by(|a, b| b.last_modified_epoch.total_cmp(&a.last_modified_epoch));
     sessions.truncate(max_items);
     sessions
 }
@@ -771,7 +773,7 @@ pub fn compute_recommendations(snapshots: &[AccountSnapshot]) -> Vec<BestAccount
             let (eff_frac, wk_frac, reset_5h) = snap.effective_group_remaining(keyword);
             let eff_bucket = (eff_frac * 100.0).round() as i64;
             let wk_bucket = (wk_frac * 1000.0).round() as i64;
-            let sooner_score = reset_5h.map(|r| -r).unwrap_or(f64::NEG_INFINITY);
+            let sooner_score = reset_5h.map_or(f64::NEG_INFINITY, |r| -r);
             let key = (eff_bucket, wk_bucket, sooner_score);
 
             let replace = match &best {

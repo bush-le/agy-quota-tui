@@ -329,9 +329,7 @@ impl AccountSnapshot {
 
     pub fn lowest_overall_bucket(&self) -> Option<&BucketQuota> {
         self.groups.iter().flat_map(|g| g.buckets.iter()).min_by(|a, b| {
-            safe_fraction(a.remaining_fraction)
-                .partial_cmp(&safe_fraction(b.remaining_fraction))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            safe_fraction(a.remaining_fraction).total_cmp(&safe_fraction(b.remaining_fraction))
         })
     }
 
@@ -341,8 +339,8 @@ impl AccountSnapshot {
             if g.name.to_ascii_lowercase().contains(&kw) {
                 let b5 = g.get_bucket_by_window("5h");
                 let bw = g.get_bucket_by_window("weekly");
-                let f5 = b5.map(|b| safe_fraction(b.remaining_fraction)).unwrap_or(1.0);
-                let fw = bw.map(|b| safe_fraction(b.remaining_fraction)).unwrap_or(1.0);
+                let f5 = b5.map_or(1.0, |b| safe_fraction(b.remaining_fraction));
+                let fw = bw.map_or(1.0, |b| safe_fraction(b.remaining_fraction));
                 let r5 = b5.and_then(|b| if b.is_full() { None } else { safe_epoch(b.reset_epoch) });
                 return (f5.min(fw), fw, r5);
             }
