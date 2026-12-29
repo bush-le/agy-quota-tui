@@ -634,14 +634,18 @@ fn format_resets_lines(
     ));
 
     if events.is_empty() {
-        let empty_msg = if store_has_any {
-            "No resets match current filter — widen -w or drop filters."
+        if store_has_any {
+            lines.push(format!(
+                "{BOLD}{blue}│{RESET}   {DIM}{muted}No resets match current filter — widen -w or drop filters.{RESET}"
+            ));
         } else {
-            "No quota resets recorded yet — baseline seeded. Run again after a reset or widen -w."
-        };
-        lines.push(format!(
-            "{BOLD}{blue}│{RESET}   {DIM}{muted}{empty_msg}{RESET}"
-        ));
+            lines.push(format!(
+                "{BOLD}{blue}│{RESET}   {DIM}{muted}No weekly quota resets recorded yet — baseline seeded.{RESET}"
+            ));
+            lines.push(format!(
+                "{BOLD}{blue}│{RESET}   {DIM}{muted}Resets appear here after the next weekly recovery or cycle shift.{RESET}"
+            ));
+        }
         lines.push(format!("{BOLD}{blue}{}{RESET}", format_footer_border()));
         return lines;
     }
@@ -987,8 +991,18 @@ mod tests {
         assert_eq!(plain_lines[0].chars().count(), BOX_WIDTH);
         assert_eq!(plain_lines[plain_lines.len() - 1].chars().count(), BOX_WIDTH);
         assert!(plain_lines.iter().any(|l| {
-            l.contains("No quota resets recorded yet — baseline seeded. Run again after a reset or widen -w.")
+            l.contains("No weekly quota resets recorded yet — baseline seeded.")
         }));
+        assert!(plain_lines.iter().any(|l| {
+            l.contains("Resets appear here after the next weekly recovery or cycle shift.")
+        }));
+        for line in &plain_lines {
+            assert!(
+                line.chars().count() <= BOX_WIDTH,
+                "empty-state line exceeded {BOX_WIDTH} chars ({}): {line}",
+                line.chars().count()
+            );
+        }
         assert!(!plain_lines.iter().any(|l| l.contains("Gap >15m")));
 
         let filtered_empty = format_resets_lines(

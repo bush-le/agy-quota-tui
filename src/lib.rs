@@ -366,7 +366,7 @@ pub fn build_resets_json_payload(
 
 pub fn format_resets_help() -> String {
     format!(
-        "agy-top {VERSION} resets — Inspect persisted quota reset history
+        "agy-top {VERSION} resets — Inspect persisted weekly quota reset history
 
 USAGE:
     agy-top resets [OPTIONS]
@@ -397,7 +397,7 @@ SUBCOMMANDS:
     stats       Local summary, cache-loss root causes & top fixes [--window 24h|7d|30d|all] [--profile ID] [--project NAME] [--json]
     sessions    Audit sessions [--window ...] [--profile ID] [--project NAME] [--flagged] [--limit N] [--sort recent|score|tokens] [--json]
     inspect     Deep visual diagnostics for a session [CID_PREFIX] [--profile ID] [--json]
-    resets      Quota reset history [-w|--window 24h|7d|30d|all (default 30d)] [--profile ID] [--early] [-n|--limit 1..=1000 (default 50)] [--json]
+    resets      Weekly quota reset history [-w|--window 24h|7d|30d|all (default 30d)] [--profile ID] [--early] [-n|--limit 1..=1000 (default 50)] [--json]
 
 OPTIONS:
     -s, --status          Print a 24-bit colorized quota snapshot table to stdout and exit

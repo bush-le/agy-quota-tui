@@ -4260,7 +4260,7 @@ fn render_resets_tab(
     let kpi_block = card_block(
         Span::styled(
             format!(
-                " RESETS ({}) │ {} · {} · {} ",
+                " RESETS ({}) │ w:{} · p:{} · {} ",
                 kpis.total,
                 state.analytics_window.as_str(),
                 prof_label,
@@ -4332,7 +4332,7 @@ fn render_resets_tab(
             vec![
                 Line::from(""),
                 Line::from(Span::styled(
-                    "  No quota resets recorded yet — baseline seeded. Resets appear here after the next quota recovery or schedule shift.",
+                    "  No weekly quota resets recorded yet — baseline seeded. Resets appear here after the next weekly recovery or cycle shift.",
                     Style::default().fg(pal.fg),
                 )),
                 Line::from(Span::styled(
@@ -5510,10 +5510,16 @@ mod tests {
         // 1. Empty store
         let mut state = DashboardState::new(profiles.clone(), AppConfig::default(), Vec::new());
         state.set_tab(TuiTab::Resets);
+        state.analytics_window = TimeWindow::All;
+        state.recompute_reset_caches(now);
         for (w, h) in [(80, 24), (120, 36), (160, 45)] {
             let out = render_to_string(&state, w, h);
             assert!(
-                out.contains("No quota resets recorded yet"),
+                out.contains("w:all · p:All · All"),
+                "missing prefixed KPI title at {w}x{h}: {out}"
+            );
+            assert!(
+                out.contains("No weekly quota resets recorded yet"),
                 "missing empty store message at {w}x{h}: {out}"
             );
             assert!(
@@ -5521,6 +5527,7 @@ mod tests {
                 "missing baseline seeded hint at {w}x{h}"
             );
         }
+        state.analytics_window = TimeWindow::D7;
 
         // 2. Populated store across 80x24, 120x36, 160x45
         state.update_reset_events_at(sample_mixed_events(now), now);
@@ -5568,6 +5575,19 @@ mod tests {
         assert!(
             shift_flat.contains("Schedule shifted without quota recovery. No alert sent."),
             "missing shift note: {shift_out}"
+        );
+
+        // Check KPI title with profile filter + Early Only at 80 cols.
+        let mut filt_state = DashboardState::new(profiles.clone(), AppConfig::default(), Vec::new());
+        filt_state.set_tab(TuiTab::Resets);
+        filt_state.analytics_window = TimeWindow::D7;
+        filt_state.analytics_profile_filter = Some("agy".to_string());
+        filt_state.resets_early_only = true;
+        filt_state.recompute_reset_caches(now);
+        let filt_hdr = render_to_string(&filt_state, 80, 24);
+        assert!(
+            filt_hdr.contains("w:7d · p:agy · Early Only"),
+            "missing filtered KPI title at 80 cols: {filt_hdr}"
         );
 
         // Filtered empty state also clamps resets_selected_idx to 0.
