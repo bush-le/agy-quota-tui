@@ -1321,10 +1321,9 @@ fn build_reset_line(
 
     if let Some(ev) = early_ev {
         let ago = format_relative_ago(ev.detected_at_epoch, now_epoch);
-        let delta_pct = ((safe_fraction(ev.new_fraction) - safe_fraction(ev.prev_fraction)) * 100.0)
-            .round() as i32;
-        let delta_str = if delta_pct > 0 {
-            format!("+{delta_pct}%")
+        let raw_delta = format_delta_pct(ev.prev_fraction, ev.new_fraction);
+        let delta_str = if raw_delta.starts_with('+') {
+            raw_delta
         } else {
             String::new()
         };
@@ -4620,6 +4619,21 @@ mod tests {
         }
         let g_wide = line_to_string(&build_reset_line(&bucket, now, now_local, 62, Some(&early), true, &pal));
         assert!(g_wide.contains("Global +35% 2h ago") && g_wide.chars().count() <= 62);
+
+        // Regression: strip and inline card line must both round endpoints via format_delta_pct (+1%, never +2%).
+        let bounce_ev = make_reset(
+            "e-bounce", "work", "Work", "Gemini Models", "gemini-weekly",
+            0.729_062_378_406_524_7, 0.744_313_716_888_427_7,
+            bucket.reset_epoch, bucket.reset_epoch, now - 7_325.0, now - 7_200.0,
+        );
+        let mut bounce_state = DashboardState::new(sample_profiles(), AppConfig::default(), vec![sample_snapshot("work", "Work", now)]);
+        bounce_state.update_reset_events_at(vec![bounce_ev.clone()], now);
+        let strip_out = render_to_string(&bounce_state, 120, 30);
+        assert!(strip_out.contains("73%→74% (+1%)") && !strip_out.contains("+2%"), "strip mismatch: {strip_out:?}");
+        for (inner_w, expect_sub) in [(46usize, "E:+1% 2h"), (62usize, "Early +1% 2h ago")] {
+            let line = line_to_string(&build_reset_line(&bucket, now, now_local, inner_w, Some(&bounce_ev), false, &pal));
+            assert!(line.contains(expect_sub) && !line.contains("+2%"), "inner_w={inner_w}: {line:?}");
+        }
 
         let due_bucket = BucketQuota { reset_epoch: Some(now - 5.0), ..bucket.clone() };
         for inner_w in [28usize, 30] {

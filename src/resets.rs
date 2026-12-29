@@ -24,7 +24,9 @@ pub const MAX_RESET_EVENTS: usize = 1000;
 pub const MAX_RESET_BASELINES: usize = 256;
 pub const RESET_RETENTION_SECS: f64 = 90.0 * 86_400.0;
 pub const EARLY_GRACE_SECS: f64 = 300.0; // 5m before scheduled reset_epoch
-pub const EARLY_DELTA_MIN: f64 = 0.01; // +1% mid-week refill
+pub const FULL_REFILL_PREV_MAX: f64 = 0.90; // baseline must have meaningful burn (<90%)
+pub const FULL_REFILL_CURR_MIN: f64 = 0.95; // full-bar bonus refill lands near 100% (>=95%)
+pub const HUGE_REFILL_DELTA_MIN: f64 = 0.25; // catch huge refills burned down before next poll
 pub const EARLY_CYCLE_SHIFT_SECS: f64 = 86_400.0; // 24h cycle shift
 pub const GLOBAL_CORRELATION_SECS: f64 = 1800.0; // 30m bounded diameter
 pub const MAX_RESET_FILE_BYTES: u64 = 4 * 1024 * 1024; // 4 MB
@@ -421,20 +423,23 @@ pub fn detect_and_record_resets_dirty(
 
                 // Never emit on unprimed 100% -> 99.98% priming; advance baseline silently.
                 if prev.remaining_fraction < 1.0 {
+                    let prev_frac = prev.remaining_fraction;
                     let is_before_reset = prev
                         .reset_epoch
                         .is_some_and(|rep| detected_at < rep - EARLY_GRACE_SECS);
-                    let delta = curr_frac - prev.remaining_fraction;
-                    let is_refill = delta >= EARLY_DELTA_MIN - 1e-6;
+                    let delta = curr_frac - prev_frac;
+                    let is_full_refill =
+                        prev_frac < FULL_REFILL_PREV_MAX && curr_frac >= FULL_REFILL_CURR_MIN;
+                    let is_huge_jump = delta >= HUGE_REFILL_DELTA_MIN - 1e-6;
                     let is_early_cycle_shift = match (prev.reset_epoch, curr_reset_epoch) {
                         (Some(p), Some(n)) => {
                             n - p >= EARLY_CYCLE_SHIFT_SECS
-                                && (curr_frac >= 0.95 || delta > 0.0)
+                                && (curr_frac >= FULL_REFILL_CURR_MIN || delta > 0.0)
                         }
                         _ => false,
                     };
 
-                    if is_before_reset && (is_refill || is_early_cycle_shift) {
+                    if is_before_reset && (is_full_refill || is_huge_jump || is_early_cycle_shift) {
                         let event_id = compute_event_id(
                             &profile_id,
                             &group_name,
@@ -992,22 +997,57 @@ mod tests {
     }
 
     #[test]
-    fn early_refill_without_reset_time_change_catches_plus_1pct_not_noise() {
+    fn early_refill_without_reset_time_change_catches_full_bar_and_huge_not_bounces() {
         let mut store = ResetStore::default();
         let rep = T0 + 3.0 * 86_400.0;
-        let s1 = make_snap("p1", "Main", true, T0, "Gemini Models", "gw", "weekly", 0.87, Some(rep));
-        let _ = detect_and_record_resets(&mut store, &[s1], T0);
 
-        // Tiny noise (+0.0005) does not trigger.
-        let s_noise = make_snap("p1", "Main", true, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.8705, Some(rep));
-        assert!(detect_and_record_resets(&mut store, &[s_noise], T0 + 300.0).is_empty());
+        // Real-world rolling/retry refund bounce (+1.53%, unchanged reset_epoch) emits NO event.
+        let b0 = make_snap(
+            "agy3",
+            "agy3",
+            true,
+            T0,
+            "Gemini Models",
+            "gemini-weekly",
+            "weekly",
+            0.729_062_378_406_524_7,
+            Some(rep),
+        );
+        let _ = detect_and_record_resets(&mut store, &[b0], T0);
+        let b1 = make_snap(
+            "agy3",
+            "agy3",
+            true,
+            T0 + 125.0,
+            "Gemini Models",
+            "gemini-weekly",
+            "weekly",
+            0.744_313_716_888_427_7,
+            Some(rep),
+        );
+        assert!(detect_and_record_resets(&mut store, &[b1], T0 + 125.0).is_empty());
 
-        // +1.2% refill with SAME reset_epoch DOES trigger!
-        let s_refill = make_snap("p1", "Main", true, T0 + 600.0, "Gemini Models", "gw", "weekly", 0.882, Some(rep));
-        let emitted = detect_and_record_resets(&mut store, &[s_refill], T0 + 600.0);
-        assert_eq!(emitted.len(), 1);
-        assert_eq!(emitted[0].prev_reset_epoch, emitted[0].new_reset_epoch);
-        assert!((emitted[0].new_fraction - 0.882).abs() < 1e-9);
+        // Mid-bar bounce (+15%, unchanged reset_epoch) emits NO event.
+        let m0 = make_snap("p_mid", "Mid", true, T0, "Gemini Models", "gw", "weekly", 0.50, Some(rep));
+        let _ = detect_and_record_resets(&mut store, &[m0], T0);
+        let m1 = make_snap("p_mid", "Mid", true, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.65, Some(rep));
+        assert!(detect_and_record_resets(&mut store, &[m1], T0 + 300.0).is_empty());
+
+        // Full-bar bonus refills with SAME reset_epoch trigger EARLY.
+        for (pid, prev_f, curr_f) in [
+            ("p_near", 0.871, 0.9998),
+            ("p_empty", 0.05, 1.0),
+            ("p_primed", 0.20, 0.96),
+            ("p_huge_burned", 0.05, 0.60),
+        ] {
+            let s1 = make_snap(pid, pid, true, T0, "Gemini Models", "gw", "weekly", prev_f, Some(rep));
+            let _ = detect_and_record_resets(&mut store, &[s1], T0);
+            let s2 = make_snap(pid, pid, true, T0 + 600.0, "Gemini Models", "gw", "weekly", curr_f, Some(rep));
+            let emitted = detect_and_record_resets(&mut store, &[s2], T0 + 600.0);
+            assert_eq!(emitted.len(), 1, "{pid}: {prev_f} -> {curr_f} should trigger");
+            assert_eq!(emitted[0].prev_reset_epoch, emitted[0].new_reset_epoch);
+            assert!((emitted[0].new_fraction - curr_f).abs() < 1e-9);
+        }
     }
 
     #[test]
@@ -1221,21 +1261,15 @@ mod tests {
     }
 
     #[test]
-    fn exact_1pct_f64_and_f32_refills_and_forward_only_cycle_shifts() {
+    fn exact_25pct_boundary_refill_and_forward_only_cycle_shifts() {
         let mut store = ResetStore::default();
         let rep = T0 + 3.0 * 86_400.0;
 
-        // f64 exact +1%: 0.29 - 0.28 = 0.00999999999999995
-        let s1 = make_snap("p1", "Main", true, T0, "Gemini Models", "gw", "weekly", 0.28, Some(rep));
+        // IEEE-754 exact +25% boundary: 0.65 - 0.40 = 0.24999999999999994
+        let s1 = make_snap("p1", "Main", true, T0, "Gemini Models", "gw", "weekly", 0.40, Some(rep));
         let _ = detect_and_record_resets(&mut store, &[s1], T0);
-        let s2 = make_snap("p1", "Main", true, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.29, Some(rep));
+        let s2 = make_snap("p1", "Main", true, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.65, Some(rep));
         assert_eq!(detect_and_record_resets(&mut store, &[s2], T0 + 300.0).len(), 1);
-
-        // f32 exact +1%: (0.81_f32 as f64) - (0.80_f32 as f64)
-        let f1 = make_snap("p2", "Alt", true, T0, "Gemini Models", "gw", "weekly", f64::from(0.80_f32), Some(rep));
-        let _ = detect_and_record_resets(&mut store, &[f1], T0);
-        let f2 = make_snap("p2", "Alt", true, T0 + 300.0, "Gemini Models", "gw", "weekly", f64::from(0.81_f32), Some(rep));
-        assert_eq!(detect_and_record_resets(&mut store, &[f2], T0 + 300.0).len(), 1);
 
         // Backward -24h shift (with slight drop or flat) -> ignored
         let b1 = make_snap("p3", "Back", true, T0, "Gemini Models", "gw", "weekly", 0.97, Some(rep));
