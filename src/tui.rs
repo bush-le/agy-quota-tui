@@ -459,7 +459,7 @@ impl DashboardState {
             if ev.detected_at_epoch >= cutoff_7d {
                 recent_7d.push(idx);
             }
-            if age_secs > RESET_BADGE_48H_SECS {
+            if !age_secs.is_finite() || age_secs > RESET_BADGE_48H_SECS {
                 continue;
             }
             early_48h_count += 1;
@@ -1130,7 +1130,7 @@ fn build_reset_burst_alert(
         let k = g.distinct_profiles;
         let n = g.total_profiles.max(total_profiles).max(k);
         let text = truncate_chars(
-            &format!("GLOBAL ({k}/{n}): {count} weekly resets ({k} profiles)"),
+            &format!("GLOBAL ({k}/{n}): {count} weekly resets ({m} profiles)"),
             TOAST_MAX_CHARS,
         );
         return Some(ToastMessage::new(text, ToastKind::ResetGlobal));
@@ -4627,17 +4627,18 @@ mod tests {
         assert!(!a_early.text.contains("F4 Resets"));
 
         let eg = make_reset("eg", "pro", "Pro", "Gemini 4 Argon", "a-wk", 0.20, 1.0, Some(now + 2.0 * 86_400.0), Some(now + 7.0 * 86_400.0), now - 120.0, now + 60.0);
-        let clusters = correlate_global_resets(&[e1.clone(), eg.clone()], 3);
-        let a_global = build_reset_burst_alert(&[e1, eg], &clusters, 3).expect("global burst");
+        let esolo = make_reset("es", "alt", "Alt", "Claude & GPT", "c-wk", 0.30, 1.0, Some(now + 2.0 * 86_400.0), Some(now + 7.0 * 86_400.0), now - 120.0, now + 90.0);
+        let clusters = correlate_global_resets(&[e1.clone(), eg.clone(), esolo.clone()], 3);
+        let a_global = build_reset_burst_alert(&[e1, eg, esolo], &clusters, 3).expect("global burst");
         assert_eq!(a_global.kind, ToastKind::ResetGlobal);
-        assert!(a_global.text.contains("GLOBAL (2/3): 2 weekly resets"));
+        assert!(a_global.text.contains("GLOBAL (2/3): 3 weekly resets (3 profiles)"));
         assert!(!a_global.text.contains("F4 Resets"));
         assert!(a_global.text.chars().count() <= TOAST_MAX_CHARS);
 
         let mut state = DashboardState::new(sample_profiles(), AppConfig::default(), Vec::new());
         state.toast = Some(a_global);
         let rendered = render_to_string(&state, 120, 24);
-        assert!(rendered.contains(" GLOBAL (2/3)  2 weekly resets"));
+        assert!(rendered.contains(" GLOBAL (2/3)  3 weekly resets (3 profiles)"));
         state.set_info_toast("Syncing data...");
         assert_eq!(state.toast.as_ref().map(|t| t.kind), Some(ToastKind::ResetGlobal));
     }

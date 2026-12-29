@@ -20,7 +20,7 @@ use crate::models::{
 };
 use crate::profiles::locate_agy_binary;
 use crate::resets::{
-    detect_and_record_resets, load_reset_store, save_reset_store, ResetEvent,
+    detect_and_record_resets, load_reset_store, save_reset_store, try_load_reset_store, ResetEvent,
 };
 use crate::security::{
     atomic_write_json, build_isolated_command, build_isolated_models_command,
@@ -995,16 +995,17 @@ impl QuotaCollector {
 
         if results.iter().any(|s| s.ok) {
             let now = now_epoch_secs();
-            let mut store = load_reset_store(None);
-            let before = store.clone();
-            let new_events = detect_and_record_resets(&mut store, &results, now);
-            let saved_ok = if store != before {
-                save_reset_store(&store, None).is_ok()
-            } else {
-                true
-            };
-            if saved_ok && !new_events.is_empty() {
-                append_pending_reset_events(&mut guard.pending_reset_events, new_events);
+            if let Ok(mut store) = try_load_reset_store(None) {
+                let before = store.clone();
+                let new_events = detect_and_record_resets(&mut store, &results, now);
+                let saved_ok = if store != before {
+                    save_reset_store(&store, None).is_ok()
+                } else {
+                    true
+                };
+                if saved_ok && !new_events.is_empty() {
+                    append_pending_reset_events(&mut guard.pending_reset_events, new_events);
+                }
             }
         }
 

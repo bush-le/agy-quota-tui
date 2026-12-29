@@ -255,7 +255,7 @@ fn format_gap_duration(prev_epoch: f64, detected_epoch: f64) -> (String, bool) {
 fn format_short_group(group_name: &str, max_chars: usize) -> String {
     let lower = group_name.trim().to_ascii_lowercase();
     let base = if lower.contains("argon") {
-        if max_chars <= 10 {
+        if max_chars <= 12 {
             "Argon"
         } else {
             "Gemini 4 Argon"

@@ -394,11 +394,11 @@ pub fn detect_and_record_resets(
                         .reset_epoch
                         .is_some_and(|rep| detected_at < rep - EARLY_GRACE_SECS);
                     let delta = curr_frac - prev.remaining_fraction;
-                    let is_refill = delta > EARLY_DELTA_MIN;
+                    let is_refill = delta >= EARLY_DELTA_MIN - 1e-6;
                     let is_early_cycle_shift = match (prev.reset_epoch, curr_reset_epoch) {
                         (Some(p), Some(n)) => {
-                            (n - p).abs() >= EARLY_CYCLE_SHIFT_SECS
-                                && (curr_frac >= 0.95 || delta >= 0.0)
+                            n - p >= EARLY_CYCLE_SHIFT_SECS
+                                && (curr_frac >= 0.95 || delta > 0.0)
                         }
                         _ => false,
                     };
@@ -545,25 +545,48 @@ pub fn count_global_clusters(
     count
 }
 
-/// Count distinct bonus reset waves represented among `events`, grouping events by
-/// `detected_at_epoch` with a bounded-diameter `GLOBAL_CORRELATION_SECS` (30m) window
-/// (no transitive chaining). Three accounts refilled together count as 1 wave; two
-/// resets 2 days apart count as 2 waves.
+struct BonusWave {
+    anchor_t: f64,
+    keys: BTreeSet<BaselineKey>,
+}
+
+/// Count distinct bonus reset waves represented among `events` using earliest-compatible
+/// hybrid wave assignment: an event joins the oldest wave whose anchor either falls after
+/// the event's `prev_fetched_at_epoch` (offline recovery spanning that wave) or lies within
+/// `GLOBAL_CORRELATION_SECS` (30m), provided the same `(profile_id, group_name, bucket_id)`
+/// is not already in that wave.
 pub fn count_bonus_waves(events: &[&ResetEvent]) -> usize {
-    let mut times: Vec<f64> = events.iter().map(|e| e.detected_at_epoch).collect();
-    times.sort_by(f64::total_cmp);
-    let mut count = 0usize;
-    let mut wave_start: Option<f64> = None;
-    for ts in times {
-        match wave_start {
-            Some(start) if ts - start <= GLOBAL_CORRELATION_SECS => {}
-            _ => {
-                count += 1;
-                wave_start = Some(ts);
-            }
+    let mut ordered: Vec<&ResetEvent> = events.to_vec();
+    ordered.sort_by(|a, b| {
+        a.detected_at_epoch
+            .total_cmp(&b.detected_at_epoch)
+            .then_with(|| a.event_id.cmp(&b.event_id))
+    });
+
+    let mut waves: Vec<BonusWave> = Vec::new();
+    for ev in ordered {
+        let key = (
+            ev.profile_id.clone(),
+            ev.group_name.clone(),
+            ev.bucket_id.clone(),
+        );
+        let matched = waves.iter_mut().find(|w| {
+            !w.keys.contains(&key)
+                && (ev.prev_fetched_at_epoch < w.anchor_t
+                    || ev.detected_at_epoch - w.anchor_t <= GLOBAL_CORRELATION_SECS)
+        });
+        if let Some(wave) = matched {
+            wave.keys.insert(key);
+        } else {
+            let mut keys = BTreeSet::new();
+            keys.insert(key);
+            waves.push(BonusWave {
+                anchor_t: ev.detected_at_epoch,
+                keys,
+            });
         }
     }
-    count
+    waves.len()
 }
 
 /// Format an elapsed time since `event_epoch` as `<1m`, `5m`, `2h`, or `3d`.
@@ -690,16 +713,14 @@ pub fn filter_resets<'a>(
     out
 }
 
-/// Load the persistent reset store from `~/.cache/agy-tui/reset-events.jsonl`.
-/// Missing files return an empty store; malformed, invalid, or legacy `scheduled`/`shift`/`5h`
-/// lines are skipped cleanly while preserving v1 weekly baselines and early weekly events.
-pub fn load_reset_store(real_home: Option<&Path>) -> ResetStore {
-    let Ok(cache_dir) = get_safe_persistent_cache_dir(real_home) else {
-        return ResetStore::default();
-    };
-    let Ok(Some(bytes)) = safe_read_bytes(&cache_dir, RESET_EVENTS_FILENAME, MAX_RESET_FILE_BYTES)
+/// Load the persistent reset store from `~/.cache/agy-tui/reset-events.jsonl`, returning
+/// `Ok(ResetStore::default())` only when the file does not exist yet and `Err` on real
+/// read/security/oversize errors so callers never overwrite persisted history after a read failure.
+pub fn try_load_reset_store(real_home: Option<&Path>) -> Result<ResetStore, SecurityError> {
+    let cache_dir = get_safe_persistent_cache_dir(real_home)?;
+    let Some(bytes) = safe_read_bytes(&cache_dir, RESET_EVENTS_FILENAME, MAX_RESET_FILE_BYTES)?
     else {
-        return ResetStore::default();
+        return Ok(ResetStore::default());
     };
     let text = String::from_utf8_lossy(&bytes);
     let mut store = ResetStore::default();
@@ -738,7 +759,13 @@ pub fn load_reset_store(real_home: Option<&Path>) -> ResetStore {
 
     sort_and_cap_events(&mut store.events, None);
     cap_baselines(&mut store.baselines);
-    store
+    Ok(store)
+}
+
+/// Load the persistent reset store from `~/.cache/agy-tui/reset-events.jsonl` for read-only
+/// callers, falling back to an empty store on missing files or errors.
+pub fn load_reset_store(real_home: Option<&Path>) -> ResetStore {
+    try_load_reset_store(real_home).unwrap_or_default()
 }
 
 /// Atomically persist the reset store to `~/.cache/agy-tui/reset-events.jsonl` (`0600`).
@@ -1117,5 +1144,146 @@ mod tests {
         assert!(short_win.starts_with('[') && short_win.contains(" → ") && short_win.ends_with(']'));
         let long_win = format_detection_window(T0, T0 + 1800.0);
         assert!(long_win.contains('/') && long_win.contains(" → "));
+    }
+
+    #[test]
+    fn exact_1pct_f64_and_f32_refills_and_forward_only_cycle_shifts() {
+        let mut store = ResetStore::default();
+        let rep = T0 + 3.0 * 86_400.0;
+
+        // f64 exact +1%: 0.29 - 0.28 = 0.00999999999999995
+        let s1 = make_snap("p1", "Main", true, T0, "Gemini Models", "gw", "weekly", 0.28, Some(rep));
+        let _ = detect_and_record_resets(&mut store, &[s1], T0);
+        let s2 = make_snap("p1", "Main", true, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.29, Some(rep));
+        assert_eq!(detect_and_record_resets(&mut store, &[s2], T0 + 300.0).len(), 1);
+
+        // f32 exact +1%: (0.81_f32 as f64) - (0.80_f32 as f64)
+        let f1 = make_snap("p2", "Alt", true, T0, "Gemini Models", "gw", "weekly", f64::from(0.80_f32), Some(rep));
+        let _ = detect_and_record_resets(&mut store, &[f1], T0);
+        let f2 = make_snap("p2", "Alt", true, T0 + 300.0, "Gemini Models", "gw", "weekly", f64::from(0.81_f32), Some(rep));
+        assert_eq!(detect_and_record_resets(&mut store, &[f2], T0 + 300.0).len(), 1);
+
+        // Backward -24h shift (with slight drop or flat) -> ignored
+        let b1 = make_snap("p3", "Back", true, T0, "Gemini Models", "gw", "weekly", 0.97, Some(rep));
+        let _ = detect_and_record_resets(&mut store, &[b1], T0);
+        let b2 = make_snap("p3", "Back", true, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.96, Some(rep - 86_400.0));
+        assert!(detect_and_record_resets(&mut store, &[b2], T0 + 300.0).is_empty());
+
+        // Forward +24h shift with exact delta == 0.0 at 0.50 -> ignored
+        let z1 = make_snap("p4", "Flat", true, T0, "Gemini Models", "gw", "weekly", 0.50, Some(rep));
+        let _ = detect_and_record_resets(&mut store, &[z1], T0);
+        let z2 = make_snap("p4", "Flat", true, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.50, Some(rep + 86_400.0));
+        assert!(detect_and_record_resets(&mut store, &[z2], T0 + 300.0).is_empty());
+
+        // Forward +24h idle near-full 0.9998 -> 0.9995 -> detected
+        let i1 = make_snap("p5", "Idle", true, T0, "Gemini 4 Argon", "aw", "weekly", 0.9998, Some(rep));
+        let _ = detect_and_record_resets(&mut store, &[i1], T0);
+        let i2 = make_snap("p5", "Idle", true, T0 + 300.0, "Gemini 4 Argon", "aw", "weekly", 0.9995, Some(rep + 86_400.0));
+        assert_eq!(detect_and_record_resets(&mut store, &[i2], T0 + 300.0).len(), 1);
+
+        // Forward +24h after spend 0.10 -> 0.105 -> detected
+        let sp1 = make_snap("p6", "Spend", true, T0, "Claude & GPT", "cw", "weekly", 0.10, Some(rep));
+        let _ = detect_and_record_resets(&mut store, &[sp1], T0);
+        let sp2 = make_snap("p6", "Spend", true, T0 + 300.0, "Claude & GPT", "cw", "weekly", 0.105, Some(rep + 86_400.0));
+        assert_eq!(detect_and_record_resets(&mut store, &[sp2], T0 + 300.0).len(), 1);
+    }
+
+    #[test]
+    fn hybrid_count_bonus_waves_eleven_scenarios() {
+        let ev = |id: &str, pid: &str, group: &str, bid: &str, prev: f64, det: f64| ResetEvent {
+            schema_version: RESET_EVENTS_SCHEMA_VERSION,
+            event_id: id.to_string(),
+            profile_id: pid.to_string(),
+            label: pid.to_string(),
+            group_name: group.to_string(),
+            bucket_id: bid.to_string(),
+            prev_fraction: 0.2,
+            new_fraction: 0.99,
+            prev_reset_epoch: Some(det + 86_400.0),
+            new_reset_epoch: Some(det + 604_800.0),
+            prev_fetched_at_epoch: prev,
+            detected_at_epoch: det,
+        };
+        let count = |slice: &[ResetEvent]| count_bonus_waves(&slice.iter().collect::<Vec<_>>());
+
+        // 1. 3 simultaneous -> 1
+        assert_eq!(count(&[
+            ev("1", "p1", "Gemini", "gw", T0 - 300.0, T0),
+            ev("2", "p2", "Gemini", "gw", T0 - 300.0, T0 + 120.0),
+            ev("3", "p3", "Gemini", "gw", T0 - 300.0, T0 + 240.0),
+        ]), 1);
+        // 2. agy2 offline 40m -> 1
+        assert_eq!(count(&[
+            ev("1", "p1", "Gemini", "gw", T0 - 300.0, T0),
+            ev("2", "p2", "Gemini", "gw", T0 - 300.0, T0 + 2400.0),
+        ]), 1);
+        // 3. agy2 offline 6h -> 1
+        assert_eq!(count(&[
+            ev("1", "p1", "Gemini", "gw", T0 - 300.0, T0),
+            ev("2", "p2", "Gemini", "gw", T0 - 300.0, T0 + 6.0 * 3600.0),
+        ]), 1);
+        // 4. 15m disjoint staged rollout -> 1
+        assert_eq!(count(&[
+            ev("1", "p1", "Gemini", "gw", T0 - 300.0, T0),
+            ev("2", "p2", "Gemini", "gw", T0 + 600.0, T0 + 900.0),
+        ]), 1);
+        // 5. Same-bucket back-to-back 5m refills -> 2
+        assert_eq!(count(&[
+            ev("1", "p1", "Gemini", "gw", T0 - 300.0, T0),
+            ev("2", "p1", "Gemini", "gw", T0, T0 + 300.0),
+        ]), 2);
+        // 6. 2-day sleep bridging 2 real waves -> 2
+        assert_eq!(count(&[
+            ev("w1", "p1", "Gemini", "gw", T0 - 300.0, T0),
+            ev("w2", "p1", "Gemini", "gw", T0 + 2.0 * 86_400.0 - 300.0, T0 + 2.0 * 86_400.0),
+            ev("br", "p2", "Gemini", "gw", T0 - 600.0, T0 + 2.0 * 86_400.0 + 300.0),
+        ]), 2);
+        // 7. b asleep across W1 + separate W2 -> 2
+        assert_eq!(count(&[
+            ev("w1", "p1", "Gemini", "gw", T0 - 300.0, T0),
+            ev("w1b", "p2", "Gemini", "gw", T0 - 600.0, T0 + 5000.0),
+            ev("w2b", "p2", "Gemini", "gw", T0 + 5000.0, T0 + 86_400.0),
+        ]), 2);
+        // 8. 0/1000/2000 with prev = t - 300 -> 2 (no transitive chaining)
+        assert_eq!(count(&[
+            ev("n1", "p1", "Gemini", "gw", T0 - 300.0, T0),
+            ev("n2", "p2", "Gemini", "gw", T0 + 700.0, T0 + 1000.0),
+            ev("n3", "p3", "Gemini", "gw", T0 + 1700.0, T0 + 2000.0),
+        ]), 2);
+        // 9. Tue Claude + Thu Gemini -> 2
+        assert_eq!(count(&[
+            ev("c", "p1", "Claude & GPT", "cw", T0 - 300.0, T0),
+            ev("g", "p1", "Gemini", "gw", T0 + 2.0 * 86_400.0 - 300.0, T0 + 2.0 * 86_400.0),
+        ]), 2);
+        // 10. Tue Claude + Tue Gemini -> 1
+        assert_eq!(count(&[
+            ev("c", "p1", "Claude & GPT", "cw", T0 - 300.0, T0),
+            ev("g", "p1", "Gemini", "gw", T0 - 300.0, T0 + 60.0),
+        ]), 1);
+        // 11. Late offline acct + 2nd wave 25m later -> 2
+        assert_eq!(count(&[
+            ev("w1", "p1", "Gemini", "gw", T0 - 300.0, T0),
+            ev("w1_late", "p2", "Gemini", "gw", T0 - 300.0, T0 + 3600.0),
+            ev("w2", "p1", "Gemini", "gw", T0 + 3600.0, T0 + 3600.0 + 1500.0),
+        ]), 2);
+    }
+
+    #[test]
+    fn try_load_reset_store_distinguishes_missing_from_error() {
+        let home = TempHome::new("try-load");
+        // Missing file -> Ok(empty)
+        let missing = try_load_reset_store(Some(home.path())).expect("missing should be Ok");
+        assert!(missing.baselines.is_empty() && missing.events.is_empty());
+
+        // Symlinked reset-events.jsonl -> Err (refused by O_NOFOLLOW)
+        let cache_dir = home.path().join(".cache").join("agy-tui");
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&cache_dir)
+            .expect("create cache dir");
+        std::os::unix::fs::symlink("/dev/null", cache_dir.join(RESET_EVENTS_FILENAME))
+            .expect("create symlink");
+        assert!(try_load_reset_store(Some(home.path())).is_err());
     }
 }
