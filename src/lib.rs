@@ -27,11 +27,13 @@ use crate::analytics::{
 use crate::collector::{compute_recommendations, QuotaCollector};
 use crate::models::now_epoch_secs;
 use crate::profiles::get_active_profiles_fast;
-use crate::resets::{correlate_global_resets, filter_resets, GlobalClusterInfo, ResetEvent};
+use crate::resets::{
+    correlate_global_resets, count_bonus_waves, count_global_clusters, filter_resets,
+    GlobalClusterInfo, ResetEvent,
+};
 use crate::security::{ensure_non_root, redact_sensitive_text, validate_identifier, SecurityError};
 use crate::snapshot::{
-    compute_reset_kpis, print_profiles_table, render_resets_to_stdout,
-    render_snapshot_with_resets_to_stdout, ResetKpiSummary,
+    print_profiles_table, render_resets_to_stdout, render_snapshot_with_resets_to_stdout,
 };
 use crate::telemetry::{analyze_session_diagnostics, collect_all_profile_sessions};
 use crate::tui::run_live_tui;
@@ -86,7 +88,6 @@ pub struct InspectArgs {
 pub struct ResetsArgs {
     pub window: TimeWindow,
     pub profile: Option<String>,
-    pub early: bool,
     pub limit: usize,
     pub json: bool,
 }
@@ -278,7 +279,6 @@ pub fn parse_cli_command(raw_args: &[String]) -> Result<CliCommand, String> {
         "resets" => {
             let mut window = TimeWindow::D30;
             let mut profile = None;
-            let mut early = false;
             let mut limit = 50usize;
             let mut json = false;
             let mut i = 1usize;
@@ -296,7 +296,6 @@ pub fn parse_cli_command(raw_args: &[String]) -> Result<CliCommand, String> {
                         validate_identifier(trimmed, "--profile").map_err(|e| e.to_string())?;
                         profile = Some(trimmed.to_string());
                     }
-                    "--early" => early = true,
                     "--limit" | "-n" => {
                         let v = next_flag_value(raw_args, &mut i, "--limit")?;
                         limit = v
@@ -317,7 +316,6 @@ pub fn parse_cli_command(raw_args: &[String]) -> Result<CliCommand, String> {
             Ok(CliCommand::Resets(ResetsArgs {
                 window,
                 profile,
-                early,
                 limit,
                 json,
             }))
@@ -329,10 +327,10 @@ pub fn parse_cli_command(raw_args: &[String]) -> Result<CliCommand, String> {
 #[allow(clippy::too_many_arguments)]
 pub fn build_resets_json_payload(
     window: TimeWindow,
-    early_only: bool,
     profile_filter: Option<&str>,
     total_profiles: usize,
-    summary: ResetKpiSummary,
+    bonus_waves: usize,
+    global_clusters_count: usize,
     total_matching: usize,
     limit: usize,
     events: &[&ResetEvent],
@@ -353,20 +351,20 @@ pub fn build_resets_json_payload(
     }
     json!({
         "window": window.as_str(),
-        "early_only": early_only,
         "profile_filter": profile_filter,
         "total_profiles": total_profiles,
         "total_matching": total_matching,
         "limit": limit,
         "truncated": total_matching > events.len(),
-        "summary": summary,
+        "bonus_waves": bonus_waves,
+        "global_clusters": global_clusters_count,
         "events": items,
     })
 }
 
 pub fn format_resets_help() -> String {
     format!(
-        "agy-top {VERSION} resets — Inspect persisted weekly quota reset history
+        "agy-top {VERSION} resets — Inspect persisted early weekly quota resets
 
 USAGE:
     agy-top resets [OPTIONS]
@@ -374,9 +372,8 @@ USAGE:
 OPTIONS:
     -w, --window <SPAN>   Time window: 24h | 7d | 30d | all (default: 30d)
         --profile <ID>    Filter events to a single profile ID
-        --early           Show only early resets (excludes scheduled & shift events)
     -n, --limit <N>       Maximum events returned: 1..=1000 (default: 50)
-        --json            Emit JSON (summary covers all matches; events truncated to limit)
+        --json            Emit JSON (global_clusters covers all matches; events truncated to limit)
     -h, --help            Print this help message and exit"
     )
 }
@@ -397,7 +394,7 @@ SUBCOMMANDS:
     stats       Local summary, cache-loss root causes & top fixes [--window 24h|7d|30d|all] [--profile ID] [--project NAME] [--json]
     sessions    Audit sessions [--window ...] [--profile ID] [--project NAME] [--flagged] [--limit N] [--sort recent|score|tokens] [--json]
     inspect     Deep visual diagnostics for a session [CID_PREFIX] [--profile ID] [--json]
-    resets      Weekly quota reset history [-w|--window 24h|7d|30d|all (default 30d)] [--profile ID] [--early] [-n|--limit 1..=1000 (default 50)] [--json]
+    resets      Early weekly quota resets [-w|--window 24h|7d|30d|all (default 30d)] [--profile ID] [-n|--limit 1..=1000 (default 50)] [--json]
 
 OPTIONS:
     -s, --status          Print a 24-bit colorized quota snapshot table to stdout and exit
@@ -626,24 +623,19 @@ pub fn run_cli() -> i32 {
                 let store_has_any = !store.events.is_empty();
                 let now = now_epoch_secs();
                 let clusters = correlate_global_resets(&store.events, profiles.len());
-                let filtered = filter_resets(
-                    &store.events,
-                    ra.window,
-                    ra.profile.as_deref(),
-                    ra.early,
-                    now,
-                );
-                let summary = compute_reset_kpis(&filtered, &clusters);
+                let filtered = filter_resets(&store.events, ra.window, ra.profile.as_deref(), now);
+                let bonus_waves = count_bonus_waves(&filtered);
+                let global_clusters_count = count_global_clusters(&filtered, &clusters);
                 let total_matching = filtered.len();
                 let mut shown = filtered;
                 shown.truncate(ra.limit);
                 if ra.json {
                     let payload = build_resets_json_payload(
                         ra.window,
-                        ra.early,
                         ra.profile.as_deref(),
                         profiles.len(),
-                        summary,
+                        bonus_waves,
+                        global_clusters_count,
                         total_matching,
                         ra.limit,
                         &shown,
@@ -658,10 +650,8 @@ pub fn run_cli() -> i32 {
                         total_matching,
                         store_has_any,
                         &clusters,
-                        &summary,
                         ra.window,
                         ra.profile.as_deref(),
-                        ra.early,
                         &config.theme,
                     );
                 }
@@ -750,7 +740,6 @@ pub fn run_cli() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resets::ResetKind;
 
     fn sv(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
@@ -762,7 +751,6 @@ mod tests {
             CliCommand::Resets(ra) => {
                 assert_eq!(ra.window, TimeWindow::D30);
                 assert_eq!(ra.profile, None);
-                assert!(!ra.early);
                 assert_eq!(ra.limit, 50);
                 assert!(!ra.json);
             }
@@ -770,14 +758,13 @@ mod tests {
         }
 
         match parse_cli_command(&sv(&[
-            "resets", "-w", "24h", "--profile", "work-1", "--early", "-n", "100", "--json",
+            "resets", "-w", "24h", "--profile", "work-1", "-n", "100", "--json",
         ]))
         .expect("short flags")
         {
             CliCommand::Resets(ra) => {
                 assert_eq!(ra.window, TimeWindow::H24);
                 assert_eq!(ra.profile.as_deref(), Some("work-1"));
-                assert!(ra.early);
                 assert_eq!(ra.limit, 100);
                 assert!(ra.json);
             }
@@ -805,6 +792,7 @@ mod tests {
         let help = format_resets_help();
         assert!(help.contains("-w, --window"));
         assert!(help.contains("-n, --limit"));
+        assert!(!help.contains("--early"));
         assert!(help.contains("default: 30d"));
         assert!(help.contains("default: 50"));
         assert!(help.contains("1..=1000"));
@@ -813,6 +801,7 @@ mod tests {
     #[test]
     fn parse_resets_rejects_invalid_args() {
         for bad in [
+            &["resets", "--early"][..],
             &["resets", "--window", "90d"][..],
             &["resets", "--window"][..],
             &["resets", "--limit", "0"][..],
@@ -836,12 +825,10 @@ mod tests {
         let e1 = ResetEvent {
             schema_version: 1,
             event_id: "rst-1".to_string(),
-            kind: ResetKind::Early,
             profile_id: "p1".to_string(),
             label: "Work".to_string(),
             group_name: "Gemini 4 Argon".to_string(),
             bucket_id: "bw".to_string(),
-            window: "weekly".to_string(),
             prev_fraction: 0.18,
             new_fraction: 0.99,
             prev_reset_epoch: Some(1_760_200_000.0),
@@ -852,16 +839,14 @@ mod tests {
         let e2 = ResetEvent {
             schema_version: 1,
             event_id: "rst-2".to_string(),
-            kind: ResetKind::Scheduled,
             profile_id: "p2".to_string(),
             label: "Personal".to_string(),
             group_name: "Gemini Models".to_string(),
-            bucket_id: "b5".to_string(),
-            window: "5h".to_string(),
-            prev_fraction: 0.25,
+            bucket_id: "bw".to_string(),
+            prev_fraction: 0.87,
             new_fraction: 1.0,
-            prev_reset_epoch: Some(1_759_999_900.0),
-            new_reset_epoch: Some(1_760_018_000.0),
+            prev_reset_epoch: Some(1_760_200_000.0),
+            new_reset_epoch: Some(1_760_200_000.0),
             prev_fetched_at_epoch: 1_759_999_600.0,
             detected_at_epoch: 1_759_999_950.0,
         };
@@ -873,20 +858,13 @@ mod tests {
                 total_profiles: 3,
             },
         );
-        let summary = ResetKpiSummary {
-            total: 5,
-            early: 2,
-            scheduled: 2,
-            shift: 1,
-            global_clusters: 1,
-        };
         let shown = [&e1, &e2];
         let payload = build_resets_json_payload(
             TimeWindow::D7,
-            false,
             Some("p1"),
             3,
-            summary,
+            1,
+            1,
             5,
             2,
             &shown,
@@ -894,30 +872,26 @@ mod tests {
         );
 
         assert_eq!(payload["window"], "7d");
-        assert_eq!(payload["early_only"], false);
+        assert!(payload.get("early_only").is_none());
+        assert!(payload.get("summary").is_none());
         assert_eq!(payload["profile_filter"], "p1");
         assert_eq!(payload["total_profiles"], 3);
         assert_eq!(payload["total_matching"], 5);
         assert_eq!(payload["limit"], 2);
         assert_eq!(payload["truncated"], true);
-        assert_eq!(payload["summary"]["total"], 5);
-        assert_eq!(payload["summary"]["early"], 2);
-        assert_eq!(payload["summary"]["scheduled"], 2);
-        assert_eq!(payload["summary"]["shift"], 1);
-        assert_eq!(payload["summary"]["global_clusters"], 1);
+        assert_eq!(payload["bonus_waves"], 1);
+        assert_eq!(payload["global_clusters"], 1);
         assert_eq!(payload["events"].as_array().map(Vec::len), Some(2));
-        assert_eq!(payload["events"][0]["kind"], "early");
         assert_eq!(payload["events"][0]["global_cluster"]["distinct_profiles"], 2);
         assert_eq!(payload["events"][0]["global_cluster"]["total_profiles"], 3);
-        assert_eq!(payload["events"][1]["kind"], "scheduled");
         assert!(payload["events"][1]["global_cluster"].is_null());
 
         let untruncated = build_resets_json_payload(
             TimeWindow::D7,
-            false,
             None,
             3,
-            summary,
+            1,
+            1,
             2,
             50,
             &shown,

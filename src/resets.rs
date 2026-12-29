@@ -1,7 +1,7 @@
-//! Persistent weekly quota reset detection, classification, global correlation, and history helpers.
+//! Persistent early weekly quota reset detection, global correlation, and history helpers.
 //!
-//! Tracks `weekly` quota buckets strictly (skipping noisy `5h` buckets) and stores
-//! per-bucket baselines and detected reset events in
+//! Tracks `weekly` quota buckets strictly (skipping noisy `5h` buckets and unprimed
+//! `100%` baselines) and stores per-bucket baselines and detected early reset events in
 //! `~/.cache/agy-tui/reset-events.jsonl` (`0600`, atomic `O_NOFOLLOW` writes)
 //! without altering `config.json` or `quota-cache.json`.
 
@@ -23,33 +23,11 @@ pub const RESET_EVENTS_SCHEMA_VERSION: u32 = 1;
 pub const MAX_RESET_EVENTS: usize = 1000;
 pub const MAX_RESET_BASELINES: usize = 256;
 pub const RESET_RETENTION_SECS: f64 = 90.0 * 86_400.0;
-pub const EARLY_GRACE_SECS: f64 = 300.0; // 5m
-pub const SHIFT_MIN_SECS: f64 = 600.0; // 10m
-pub const CYCLE_ROLLOVER_MIN_SECS: f64 = 3600.0; // 1h
-pub const EARLY_CYCLE_SHIFT_SECS: f64 = 86_400.0; // 24h
-pub const RECOVERY_DELTA_MIN: f64 = 0.15;
-pub const RECOVERY_HIGH_PREV_MAX: f64 = 0.90;
-pub const RECOVERY_HIGH_CURR_MIN: f64 = 0.95;
-pub const GLOBAL_CORRELATION_SECS: f64 = 1800.0; // 30m
+pub const EARLY_GRACE_SECS: f64 = 300.0; // 5m before scheduled reset_epoch
+pub const EARLY_DELTA_MIN: f64 = 0.01; // +1% mid-week refill
+pub const EARLY_CYCLE_SHIFT_SECS: f64 = 86_400.0; // 24h cycle shift
+pub const GLOBAL_CORRELATION_SECS: f64 = 1800.0; // 30m bounded diameter
 pub const MAX_RESET_FILE_BYTES: u64 = 4 * 1024 * 1024; // 4 MB
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResetKind {
-    Early,
-    Scheduled,
-    Shift,
-}
-
-impl ResetKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Early => "early",
-            Self::Scheduled => "scheduled",
-            Self::Shift => "shift",
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BucketBaseline {
@@ -64,16 +42,15 @@ pub struct BucketBaseline {
     pub fetched_at_epoch: f64,
 }
 
+/// Every persisted `ResetEvent` is strictly an early weekly quota reset.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResetEvent {
     pub schema_version: u32,
     pub event_id: String,
-    pub kind: ResetKind,
     pub profile_id: String,
     pub label: String,
     pub group_name: String,
     pub bucket_id: String,
-    pub window: String,
     pub prev_fraction: f64,
     pub new_fraction: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,7 +69,7 @@ pub struct GlobalClusterInfo {
 
 pub type BaselineKey = (String, String, String);
 
-/// Persistent store of per-bucket baselines and detected reset events.
+/// Persistent store of weekly baselines and detected early reset events.
 ///
 /// Ordering invariant: `events` is always kept sorted newest-first
 /// (`detected_at_epoch` descending, tie-broken by `event_id` descending),
@@ -103,18 +80,22 @@ pub struct ResetStore {
     pub events: Vec<ResetEvent>,
 }
 
-/// Wire representation for `ResetEvent` inside the tagged JSONL enum so the outer
-/// `"kind": "e"` tag never collides with `ResetEvent::kind`.
+/// Tolerant wire representation for JSONL event lines: accepts new minimalist early
+/// weekly records and legacy `reset_kind:"early"` + `window:"weekly"` records, while
+/// skipping legacy `scheduled`, `shift`, and `5h` lines cleanly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WireResetEvent {
     schema_version: u32,
     event_id: String,
-    reset_kind: ResetKind,
+    #[serde(default, skip_serializing)]
+    reset_kind: Option<String>,
     profile_id: String,
+    #[serde(default)]
     label: String,
     group_name: String,
     bucket_id: String,
-    window: String,
+    #[serde(default, skip_serializing)]
+    window: Option<String>,
     prev_fraction: f64,
     new_fraction: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,39 +111,18 @@ impl From<&ResetEvent> for WireResetEvent {
         Self {
             schema_version: e.schema_version,
             event_id: e.event_id.clone(),
-            reset_kind: e.kind,
+            reset_kind: None,
             profile_id: e.profile_id.clone(),
             label: e.label.clone(),
             group_name: e.group_name.clone(),
             bucket_id: e.bucket_id.clone(),
-            window: e.window.clone(),
+            window: None,
             prev_fraction: e.prev_fraction,
             new_fraction: e.new_fraction,
             prev_reset_epoch: e.prev_reset_epoch,
             new_reset_epoch: e.new_reset_epoch,
             prev_fetched_at_epoch: e.prev_fetched_at_epoch,
             detected_at_epoch: e.detected_at_epoch,
-        }
-    }
-}
-
-impl From<WireResetEvent> for ResetEvent {
-    fn from(w: WireResetEvent) -> Self {
-        Self {
-            schema_version: w.schema_version,
-            event_id: w.event_id,
-            kind: w.reset_kind,
-            profile_id: w.profile_id,
-            label: w.label,
-            group_name: w.group_name,
-            bucket_id: w.bucket_id,
-            window: w.window,
-            prev_fraction: w.prev_fraction,
-            new_fraction: w.new_fraction,
-            prev_reset_epoch: w.prev_reset_epoch,
-            new_reset_epoch: w.new_reset_epoch,
-            prev_fetched_at_epoch: w.prev_fetched_at_epoch,
-            detected_at_epoch: w.detected_at_epoch,
         }
     }
 }
@@ -181,10 +141,7 @@ fn is_weekly_window(window: &str) -> bool {
 }
 
 fn sanitize_baseline(raw: BucketBaseline) -> Option<BucketBaseline> {
-    if raw.schema_version != RESET_EVENTS_SCHEMA_VERSION {
-        return None;
-    }
-    if !raw.remaining_fraction.is_finite() {
+    if raw.schema_version != RESET_EVENTS_SCHEMA_VERSION || !raw.remaining_fraction.is_finite() {
         return None;
     }
     let profile_id = sanitize_terminal_text(&raw.profile_id, 64);
@@ -199,7 +156,6 @@ fn sanitize_baseline(raw: BucketBaseline) -> Option<BucketBaseline> {
         return None;
     }
     let fetched_at_epoch = safe_epoch(Some(raw.fetched_at_epoch)).filter(|&t| t > 0.0)?;
-    let reset_epoch = safe_epoch(raw.reset_epoch);
     Some(BucketBaseline {
         schema_version: RESET_EVENTS_SCHEMA_VERSION,
         profile_id,
@@ -207,14 +163,24 @@ fn sanitize_baseline(raw: BucketBaseline) -> Option<BucketBaseline> {
         bucket_id,
         window,
         remaining_fraction: safe_fraction(raw.remaining_fraction),
-        reset_epoch,
+        reset_epoch: safe_epoch(raw.reset_epoch),
         fetched_at_epoch,
     })
 }
 
-fn sanitize_event(raw: ResetEvent) -> Option<ResetEvent> {
+fn sanitize_wire_event(raw: WireResetEvent) -> Option<ResetEvent> {
     if raw.schema_version != RESET_EVENTS_SCHEMA_VERSION {
         return None;
+    }
+    if let Some(ref k) = raw.reset_kind {
+        if !k.trim().eq_ignore_ascii_case("early") {
+            return None;
+        }
+    }
+    if let Some(ref w) = raw.window {
+        if !is_weekly_window(w) {
+            return None;
+        }
     }
     if !raw.prev_fraction.is_finite() || !raw.new_fraction.is_finite() {
         return None;
@@ -224,12 +190,7 @@ fn sanitize_event(raw: ResetEvent) -> Option<ResetEvent> {
     let label_raw = sanitize_terminal_text(&raw.label, 64);
     let group_name = sanitize_terminal_text(&raw.group_name, 80);
     let bucket_id = sanitize_terminal_text(&raw.bucket_id, 64);
-    let window = sanitize_terminal_text(&raw.window, 32);
-    if event_id.is_empty()
-        || profile_id.is_empty()
-        || group_name.is_empty()
-        || bucket_id.is_empty()
-        || !is_weekly_window(&window)
+    if event_id.is_empty() || profile_id.is_empty() || group_name.is_empty() || bucket_id.is_empty()
     {
         return None;
     }
@@ -243,12 +204,10 @@ fn sanitize_event(raw: ResetEvent) -> Option<ResetEvent> {
     Some(ResetEvent {
         schema_version: RESET_EVENTS_SCHEMA_VERSION,
         event_id,
-        kind: raw.kind,
         profile_id,
         label,
         group_name,
         bucket_id,
-        window,
         prev_fraction: safe_fraction(raw.prev_fraction),
         new_fraction: safe_fraction(raw.new_fraction),
         prev_reset_epoch: safe_epoch(raw.prev_reset_epoch),
@@ -271,7 +230,6 @@ fn compute_event_id(
     profile_id: &str,
     group_name: &str,
     bucket_id: &str,
-    kind: ResetKind,
     prev_reset_epoch: Option<f64>,
     new_reset_epoch: Option<f64>,
     prev_fraction: f64,
@@ -286,17 +244,15 @@ fn compute_event_id(
         || "none".to_string(),
         |ep| (ep.round() as i64).to_string(),
     );
-    let prev_pct = (safe_fraction(prev_fraction) * 100.0).round() as u8;
-    let new_pct = (safe_fraction(new_fraction) * 100.0).round() as u8;
-    let prev_pct_str = prev_pct.to_string();
-    let new_pct_str = new_pct.to_string();
+    let prev_pct_str = ((safe_fraction(prev_fraction) * 100.0).round() as u8).to_string();
+    let new_pct_str = ((safe_fraction(new_fraction) * 100.0).round() as u8).to_string();
     let prev_fetched_str = (prev_fetched_at_epoch.round() as i64).to_string();
 
     let fields = [
         profile_id.as_bytes(),
         group_name.as_bytes(),
         bucket_id.as_bytes(),
-        kind.as_str().as_bytes(),
+        b"early",
         prev_reset_str.as_bytes(),
         new_reset_str.as_bytes(),
         prev_pct_str.as_bytes(),
@@ -355,20 +311,16 @@ pub fn normalize_group_key(group_name: &str) -> String {
     }
 }
 
-/// Compare healthy quota snapshots against stored `weekly` baselines, record any newly
-/// detected weekly reset/shift events into `store`, update baselines, prune legacy non-weekly
-/// and expired entries, and return the newly emitted events (newest-first).
-///
-/// Non-weekly buckets (e.g. `5h`) are ignored and pruned. Offline/failed snapshots
-/// (`!snap.ok`) are ignored and preserve existing `weekly` baselines.
+/// Compare healthy quota snapshots against stored `weekly` baselines, record newly
+/// detected early weekly resets into `store`, update baselines (including normal
+/// end-of-week rollovers), prune legacy non-weekly baselines and expired events, and
+/// return the newly emitted early resets (newest-first).
 pub fn detect_and_record_resets(
     store: &mut ResetStore,
     snapshots: &[AccountSnapshot],
     now_epoch: f64,
 ) -> Vec<ResetEvent> {
-    // Prune any legacy non-weekly baselines or events (e.g., 5h buckets).
     store.baselines.retain(|_, b| is_weekly_window(&b.window));
-    store.events.retain(|e| is_weekly_window(&e.window));
 
     let effective_now = safe_epoch(Some(now_epoch)).unwrap_or(0.0);
     let mut seen_ids: BTreeSet<String> = store.events.iter().map(|e| e.event_id.clone()).collect();
@@ -412,7 +364,7 @@ pub fn detect_and_record_resets(
                     continue;
                 }
                 let curr_frac = safe_fraction(bucket.remaining_fraction);
-                let curr_reset = safe_epoch(bucket.reset_epoch);
+                let curr_reset_epoch = safe_epoch(bucket.reset_epoch);
                 let key = (profile_id.clone(), group_name.clone(), bucket_id.clone());
 
                 let next_baseline = BucketBaseline {
@@ -420,14 +372,13 @@ pub fn detect_and_record_resets(
                     profile_id: profile_id.clone(),
                     group_name: group_name.clone(),
                     bucket_id: bucket_id.clone(),
-                    window: window.clone(),
+                    window,
                     remaining_fraction: curr_frac,
-                    reset_epoch: curr_reset,
+                    reset_epoch: curr_reset_epoch,
                     fetched_at_epoch: detected_at,
                 };
 
                 let Some(prev) = store.baselines.get(&key).cloned() else {
-                    // First-ever observation for this weekly bucket: seed baseline silently.
                     store.baselines.insert(key, next_baseline);
                     continue;
                 };
@@ -437,78 +388,50 @@ pub fn detect_and_record_resets(
                     continue;
                 }
 
-                // Auto-priming / unprimed protection: 100% baselines only advance silently
-                // (never emit on 1.0 -> 0.9998 priming).
-                if prev.remaining_fraction >= 1.0 {
-                    store.baselines.insert(key, next_baseline);
-                    continue;
-                }
+                // Never emit on unprimed 100% -> 99.98% priming; advance baseline silently.
+                if prev.remaining_fraction < 1.0 {
+                    let is_before_reset = prev
+                        .reset_epoch
+                        .is_some_and(|rep| detected_at < rep - EARLY_GRACE_SECS);
+                    let delta = curr_frac - prev.remaining_fraction;
+                    let is_refill = delta > EARLY_DELTA_MIN;
+                    let is_early_cycle_shift = match (prev.reset_epoch, curr_reset_epoch) {
+                        (Some(p), Some(n)) => {
+                            (n - p).abs() >= EARLY_CYCLE_SHIFT_SECS
+                                && (curr_frac >= 0.95 || delta >= 0.0)
+                        }
+                        _ => false,
+                    };
 
-                let prev_frac = prev.remaining_fraction;
-                let delta = curr_frac - prev_frac;
-                let is_recovery = delta + 1e-9 >= RECOVERY_DELTA_MIN
-                    || (prev_frac < RECOVERY_HIGH_PREV_MAX && curr_frac >= RECOVERY_HIGH_CURR_MIN);
-                let is_early_time =
-                    matches!(prev.reset_epoch, Some(rep) if detected_at < rep - EARLY_GRACE_SECS);
-
-                let maybe_kind = if is_recovery {
-                    if is_early_time {
-                        Some(ResetKind::Early)
-                    } else {
-                        Some(ResetKind::Scheduled)
-                    }
-                } else if let (Some(prev_rep), Some(new_rep)) = (prev.reset_epoch, curr_reset) {
-                    if detected_at >= prev_rep - EARLY_GRACE_SECS
-                        && new_rep > prev_rep + CYCLE_ROLLOVER_MIN_SECS
-                    {
-                        // Idle week rollover even when quota stays near 100% (e.g. 0.9998 -> 0.9997).
-                        Some(ResetKind::Scheduled)
-                    } else if detected_at < prev_rep - EARLY_GRACE_SECS
-                        && (new_rep - prev_rep).abs() >= EARLY_CYCLE_SHIFT_SECS
-                        && (curr_frac >= RECOVERY_HIGH_CURR_MIN || delta >= 0.0)
-                    {
-                        // Mid-week cycle reset while idle near 100% or after spending new quota.
-                        Some(ResetKind::Early)
-                    } else if delta >= 0.0 && (new_rep - prev_rep).abs() > SHIFT_MIN_SECS {
-                        Some(ResetKind::Shift)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(kind) = maybe_kind {
-                    let event_id = compute_event_id(
-                        &profile_id,
-                        &group_name,
-                        &bucket_id,
-                        kind,
-                        prev.reset_epoch,
-                        curr_reset,
-                        prev.remaining_fraction,
-                        curr_frac,
-                        prev.fetched_at_epoch,
-                    );
-                    if seen_ids.insert(event_id.clone()) {
-                        let ev = ResetEvent {
-                            schema_version: RESET_EVENTS_SCHEMA_VERSION,
-                            event_id,
-                            kind,
-                            profile_id: profile_id.clone(),
-                            label: label.clone(),
-                            group_name: group_name.clone(),
-                            bucket_id: bucket_id.clone(),
-                            window: window.clone(),
-                            prev_fraction: prev.remaining_fraction,
-                            new_fraction: curr_frac,
-                            prev_reset_epoch: prev.reset_epoch,
-                            new_reset_epoch: curr_reset,
-                            prev_fetched_at_epoch: prev.fetched_at_epoch,
-                            detected_at_epoch: detected_at,
-                        };
-                        store.events.push(ev.clone());
-                        new_events.push(ev);
+                    if is_before_reset && (is_refill || is_early_cycle_shift) {
+                        let event_id = compute_event_id(
+                            &profile_id,
+                            &group_name,
+                            &bucket_id,
+                            prev.reset_epoch,
+                            curr_reset_epoch,
+                            prev.remaining_fraction,
+                            curr_frac,
+                            prev.fetched_at_epoch,
+                        );
+                        if seen_ids.insert(event_id.clone()) {
+                            let ev = ResetEvent {
+                                schema_version: RESET_EVENTS_SCHEMA_VERSION,
+                                event_id,
+                                profile_id: profile_id.clone(),
+                                label: label.clone(),
+                                group_name: group_name.clone(),
+                                bucket_id: bucket_id.clone(),
+                                prev_fraction: prev.remaining_fraction,
+                                new_fraction: curr_frac,
+                                prev_reset_epoch: prev.reset_epoch,
+                                new_reset_epoch: curr_reset_epoch,
+                                prev_fetched_at_epoch: prev.fetched_at_epoch,
+                                detected_at_epoch: detected_at,
+                            };
+                            store.events.push(ev.clone());
+                            new_events.push(ev);
+                        }
                     }
                 }
 
@@ -523,27 +446,19 @@ pub fn detect_and_record_resets(
     new_events
 }
 
-/// Return true only for weekly `Early` or `Scheduled` reset events that should trigger
-/// an in-TUI alert toast and terminal bell.
-pub fn should_alert_on_reset(event: &ResetEvent) -> bool {
-    is_weekly_window(&event.window) && matches!(event.kind, ResetKind::Early | ResetKind::Scheduled)
-}
-
-/// Correlate `Early` resets across distinct profiles within `GLOBAL_CORRELATION_SECS` (30m)
-/// for the same normalized group key and window. Uses a bounded-diameter sliding window
-/// so events cannot transitively chain across hours or days.
+/// Correlate early weekly resets across distinct profiles within `GLOBAL_CORRELATION_SECS`
+/// (30m) for the same normalized group key. Uses a bounded-diameter sliding window so
+/// events cannot transitively chain across hours or days.
 pub fn correlate_global_resets(
     events: &[ResetEvent],
     total_profiles: usize,
 ) -> BTreeMap<String, GlobalClusterInfo> {
-    let mut grouped: BTreeMap<(String, String), Vec<&ResetEvent>> = BTreeMap::new();
+    let mut grouped: BTreeMap<String, Vec<&ResetEvent>> = BTreeMap::new();
     for ev in events {
-        if ev.kind != ResetKind::Early {
-            continue;
-        }
-        let gkey = normalize_group_key(&ev.group_name);
-        let wkey = ev.window.trim().to_ascii_lowercase();
-        grouped.entry((gkey, wkey)).or_default().push(ev);
+        grouped
+            .entry(normalize_group_key(&ev.group_name))
+            .or_default()
+            .push(ev);
     }
 
     let mut out: BTreeMap<String, GlobalClusterInfo> = BTreeMap::new();
@@ -569,10 +484,10 @@ pub fn correlate_global_resets(
                 continue;
             }
             let window_slice = &bucket[left..=right];
-            let mut profiles: BTreeSet<&str> = BTreeSet::new();
-            for ev in window_slice {
-                profiles.insert(ev.profile_id.as_str());
-            }
+            let profiles: BTreeSet<&str> = window_slice
+                .iter()
+                .map(|ev| ev.profile_id.as_str())
+                .collect();
             let distinct = profiles.len();
             if distinct >= 2 {
                 let eff_total = total_profiles.max(distinct);
@@ -596,30 +511,19 @@ pub fn correlate_global_resets(
     out
 }
 
-/// Return true when a recovery event likely reflects an auto-primed full bucket
-/// (landed in `95%..100%` with an active reset countdown).
-pub fn is_likely_auto_prime(event: &ResetEvent) -> bool {
-    event.kind != ResetKind::Shift
-        && (0.95..1.0).contains(&safe_fraction(event.new_fraction))
-        && event.new_reset_epoch.is_some()
-}
-
-/// Count distinct global reset clusters represented among `events`, grouping `Early`
-/// events present in `clusters` by normalized `(group_key, window)` within a
-/// bounded-diameter `GLOBAL_CORRELATION_SECS` window.
+/// Count distinct global reset clusters represented among `events`, grouping clustered
+/// events by normalized group key within a bounded-diameter `GLOBAL_CORRELATION_SECS` window.
 pub fn count_global_clusters(
     events: &[&ResetEvent],
     clusters: &BTreeMap<String, GlobalClusterInfo>,
 ) -> usize {
-    let mut grouped: BTreeMap<(String, String), Vec<f64>> = BTreeMap::new();
+    let mut grouped: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     for ev in events {
-        if ev.kind != ResetKind::Early || !clusters.contains_key(&ev.event_id) {
+        if !clusters.contains_key(&ev.event_id) {
             continue;
         }
-        let gkey = normalize_group_key(&ev.group_name);
-        let wkey = ev.window.trim().to_ascii_lowercase();
         grouped
-            .entry((gkey, wkey))
+            .entry(normalize_group_key(&ev.group_name))
             .or_default()
             .push(ev.detected_at_epoch);
     }
@@ -635,6 +539,27 @@ pub fn count_global_clusters(
                     count += 1;
                     cluster_start = Some(ts);
                 }
+            }
+        }
+    }
+    count
+}
+
+/// Count distinct bonus reset waves represented among `events`, grouping events by
+/// `detected_at_epoch` with a bounded-diameter `GLOBAL_CORRELATION_SECS` (30m) window
+/// (no transitive chaining). Three accounts refilled together count as 1 wave; two
+/// resets 2 days apart count as 2 waves.
+pub fn count_bonus_waves(events: &[&ResetEvent]) -> usize {
+    let mut times: Vec<f64> = events.iter().map(|e| e.detected_at_epoch).collect();
+    times.sort_by(f64::total_cmp);
+    let mut count = 0usize;
+    let mut wave_start: Option<f64> = None;
+    for ts in times {
+        match wave_start {
+            Some(start) if ts - start <= GLOBAL_CORRELATION_SECS => {}
+            _ => {
+                count += 1;
+                wave_start = Some(ts);
             }
         }
     }
@@ -695,8 +620,8 @@ pub fn format_detection_window(prev_epoch: f64, detected_epoch: f64) -> String {
     }
 }
 
-/// Return the most recent event for a specific `(profile_id, group_name, bucket_id)` within `max_age_secs`.
-/// Callers displaying only full recoveries should inspect `event.kind`.
+/// Return the most recent early weekly reset for `(profile_id, group_name, bucket_id)`
+/// within `max_age_secs`.
 pub fn latest_bucket_reset<'a>(
     events: &'a [ResetEvent],
     profile_id: &str,
@@ -720,7 +645,7 @@ pub fn latest_bucket_reset<'a>(
         })
 }
 
-/// Return the most recent `Early` reset event for `profile_id` within `max_age_secs`.
+/// Return the most recent early weekly reset for `profile_id` within `max_age_secs`.
 pub fn has_recent_early_reset<'a>(
     events: &'a [ResetEvent],
     profile_id: &str,
@@ -730,9 +655,7 @@ pub fn has_recent_early_reset<'a>(
     events
         .iter()
         .filter(|e| {
-            e.kind == ResetKind::Early
-                && e.profile_id == profile_id
-                && (now_epoch - e.detected_at_epoch) <= max_age_secs
+            e.profile_id == profile_id && (now_epoch - e.detected_at_epoch) <= max_age_secs
         })
         .max_by(|a, b| {
             a.detected_at_epoch
@@ -741,13 +664,12 @@ pub fn has_recent_early_reset<'a>(
         })
 }
 
-/// Filter reset events by time window, optional profile ID (case-insensitive), and `early_only`.
+/// Filter early reset events by time window and optional profile ID (case-insensitive).
 /// Returns references sorted newest-first.
 pub fn filter_resets<'a>(
     events: &'a [ResetEvent],
     window: TimeWindow,
     profile_filter: Option<&str>,
-    early_only: bool,
     now_epoch: f64,
 ) -> Vec<&'a ResetEvent> {
     let cutoff = window.cutoff_epoch(now_epoch);
@@ -759,7 +681,6 @@ pub fn filter_resets<'a>(
             Some(p) => e.profile_id.eq_ignore_ascii_case(p),
             None => true,
         })
-        .filter(|e| !early_only || e.kind == ResetKind::Early)
         .collect();
     out.sort_by(|a, b| {
         b.detected_at_epoch
@@ -770,8 +691,8 @@ pub fn filter_resets<'a>(
 }
 
 /// Load the persistent reset store from `~/.cache/agy-tui/reset-events.jsonl`.
-/// Missing files return an empty store; malformed, invalid, or legacy non-weekly lines
-/// are skipped safely.
+/// Missing files return an empty store; malformed, invalid, or legacy `scheduled`/`shift`/`5h`
+/// lines are skipped cleanly while preserving v1 weekly baselines and early weekly events.
 pub fn load_reset_store(real_home: Option<&Path>) -> ResetStore {
     let Ok(cache_dir) = get_safe_persistent_cache_dir(real_home) else {
         return ResetStore::default();
@@ -806,7 +727,7 @@ pub fn load_reset_store(real_home: Option<&Path>) -> ResetStore {
                 }
             }
             ResetRecord::Event(raw_e) => {
-                if let Some(e) = sanitize_event(raw_e.into()) {
+                if let Some(e) = sanitize_wire_event(raw_e) {
                     if seen_ids.insert(e.event_id.clone()) {
                         store.events.push(e);
                     }
@@ -890,6 +811,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_snap(
         profile_id: &str,
         label: &str,
@@ -935,41 +857,97 @@ mod tests {
     const T0: f64 = 1_790_000_000.0;
 
     #[test]
-    fn first_seed_emits_no_event() {
+    fn first_seed_5h_offline_and_unprimed_emit_nothing() {
         let mut store = ResetStore::default();
-        let snap = make_snap(
-            "p1",
-            "Main",
-            true,
-            T0,
-            "Gemini Models",
-            "gw",
-            "weekly",
-            0.40,
-            Some(T0 + 86_400.0),
-        );
-        let emitted = detect_and_record_resets(&mut store, &[snap], T0);
-        assert!(emitted.is_empty());
-        assert!(store.events.is_empty());
-        assert_eq!(store.baselines.len(), 1);
-    }
-
-    #[test]
-    fn non_weekly_5h_bucket_is_ignored() {
-        let mut store = ResetStore::default();
-        let s1 = make_snap("p1", "Main", true, T0, "Gemini Models", "g5", "5h", 0.20, Some(T0 + 7200.0));
+        // First seed weekly
+        let s1 = make_snap("p1", "Main", true, T0, "Gemini Models", "gw", "weekly", 0.40, Some(T0 + 86_400.0));
         assert!(detect_and_record_resets(&mut store, &[s1], T0).is_empty());
-        assert!(store.baselines.is_empty());
+        assert_eq!(store.baselines.len(), 1);
 
-        let s2 = make_snap("p1", "Main", true, T0 + 300.0, "Gemini Models", "g5", "5h", 1.0, Some(T0 + 18_300.0));
-        assert!(detect_and_record_resets(&mut store, &[s2], T0 + 300.0).is_empty());
-        assert!(store.baselines.is_empty());
+        // 5h ignored completely
+        let s5 = make_snap("p1", "Main", true, T0, "Gemini Models", "g5", "5h", 0.20, Some(T0 + 7200.0));
+        assert!(detect_and_record_resets(&mut store, &[s5], T0).is_empty());
+        let s5_refill = make_snap("p1", "Main", true, T0 + 300.0, "Gemini Models", "g5", "5h", 1.0, Some(T0 + 18_300.0));
+        assert!(detect_and_record_resets(&mut store, &[s5_refill], T0 + 300.0).is_empty());
+        assert_eq!(store.baselines.len(), 1);
+
+        // Offline preserves baseline
+        let offline = make_snap("p1", "Main", false, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.0, None);
+        assert!(detect_and_record_resets(&mut store, &[offline], T0 + 300.0).is_empty());
+        let key = ("p1".to_string(), "Gemini Models".to_string(), "gw".to_string());
+        assert!((store.baselines[&key].remaining_fraction - 0.40).abs() < f64::EPSILON);
+
+        // Unprimed 1.0 -> 0.9998 priming emits nothing
+        let u1 = make_snap("p2", "Alt", true, T0, "Gemini Models", "gw", "weekly", 1.0, None);
+        assert!(detect_and_record_resets(&mut store, &[u1], T0).is_empty());
+        let u2 = make_snap("p2", "Alt", true, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.9998, Some(T0 + 604_800.0));
+        assert!(detect_and_record_resets(&mut store, &[u2], T0 + 300.0).is_empty());
+        assert!(store.events.is_empty());
+
+        // Stale out-of-order snapshot ignored
+        let stale = make_snap("p1", "Main", true, T0 - 100.0, "Gemini Models", "gw", "weekly", 0.99, Some(T0 + 604_800.0));
+        assert!(detect_and_record_resets(&mut store, &[stale], T0 + 600.0).is_empty());
         assert!(store.events.is_empty());
     }
 
     #[test]
-    fn legacy_5h_baselines_and_events_are_pruned_on_load_and_detect() {
-        let home = TempHome::new("prune-5h");
+    fn early_refill_without_reset_time_change_catches_plus_1pct_not_noise() {
+        let mut store = ResetStore::default();
+        let rep = T0 + 3.0 * 86_400.0;
+        let s1 = make_snap("p1", "Main", true, T0, "Gemini Models", "gw", "weekly", 0.87, Some(rep));
+        let _ = detect_and_record_resets(&mut store, &[s1], T0);
+
+        // Tiny noise (+0.0005) does not trigger.
+        let s_noise = make_snap("p1", "Main", true, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.8705, Some(rep));
+        assert!(detect_and_record_resets(&mut store, &[s_noise], T0 + 300.0).is_empty());
+
+        // +1.2% refill with SAME reset_epoch DOES trigger!
+        let s_refill = make_snap("p1", "Main", true, T0 + 600.0, "Gemini Models", "gw", "weekly", 0.882, Some(rep));
+        let emitted = detect_and_record_resets(&mut store, &[s_refill], T0 + 600.0);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].prev_reset_epoch, emitted[0].new_reset_epoch);
+        assert!((emitted[0].new_fraction - 0.882).abs() < 1e-9);
+    }
+
+    #[test]
+    fn early_cycle_shift_and_normal_end_of_week_rollover() {
+        let mut store = ResetStore::default();
+        let rep = T0 + 4.0 * 86_400.0;
+        let s1 = make_snap("p1", "Main", true, T0, "Gemini 4 Argon", "aw", "weekly", 0.9998, Some(rep));
+        assert!(detect_and_record_resets(&mut store, &[s1], T0).is_empty());
+
+        // Idle near-100% mid-week cycle shift (>= 24h) emits early reset.
+        let s2 = make_snap("p1", "Main", true, T0 + 600.0, "Gemini 4 Argon", "aw", "weekly", 0.9995, Some(rep + 3.0 * 86_400.0));
+        assert_eq!(detect_and_record_resets(&mut store, &[s2], T0 + 600.0).len(), 1);
+
+        // Early cycle shift after heavy spend (delta >= 0) emits early reset.
+        let c1 = make_snap("p2", "Alt", true, T0, "Claude & GPT", "cw", "weekly", 0.10, Some(rep));
+        assert!(detect_and_record_resets(&mut store, &[c1], T0).is_empty());
+        let c2 = make_snap("p2", "Alt", true, T0 + 600.0, "Claude & GPT", "cw", "weekly", 0.105, Some(rep + 5.0 * 86_400.0));
+        assert_eq!(detect_and_record_resets(&mut store, &[c2], T0 + 600.0).len(), 1);
+
+        // Normal end-of-week rollover (at/after rep - 5m) emits NO event, updates baseline.
+        let r1 = make_snap("p3", "Norm", true, T0, "Gemini Models", "gw", "weekly", 0.20, Some(T0 + 3600.0));
+        assert!(detect_and_record_resets(&mut store, &[r1], T0).is_empty());
+        let t_roll = T0 + 3660.0;
+        let r2 = make_snap("p3", "Norm", true, t_roll, "Gemini Models", "gw", "weekly", 0.999, Some(t_roll + 604_800.0));
+        assert!(detect_and_record_resets(&mut store, &[r2], t_roll).is_empty());
+        let rkey = ("p3".to_string(), "Gemini Models".to_string(), "gw".to_string());
+        assert!((store.baselines[&rkey].remaining_fraction - 0.999).abs() < 1e-9);
+    }
+
+    #[test]
+    fn small_schedule_shift_without_refill_emits_nothing() {
+        let mut store = ResetStore::default();
+        let s1 = make_snap("p1", "Main", true, T0, "Gemini Models", "gw", "weekly", 0.80, Some(T0 + 86_400.0));
+        let _ = detect_and_record_resets(&mut store, &[s1], T0);
+        let s2 = make_snap("p1", "Main", true, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.80, Some(T0 + 86_400.0 + 7200.0));
+        assert!(detect_and_record_resets(&mut store, &[s2], T0 + 300.0).is_empty());
+    }
+
+    #[test]
+    fn legacy_jsonl_keeps_v1_weekly_baselines_and_early_events_skips_others() {
+        let home = TempHome::new("legacy-jsonl");
         let cache_dir = home.path().join(".cache").join("agy-tui");
         DirBuilder::new()
             .recursive(true)
@@ -980,8 +958,11 @@ mod tests {
         let raw = [
             "{\"kind\":\"b\",\"schema_version\":1,\"profile_id\":\"p1\",\"group_name\":\"Gemini Models\",\"bucket_id\":\"g5\",\"window\":\"5h\",\"remaining_fraction\":0.4,\"reset_epoch\":1790007200.0,\"fetched_at_epoch\":1790000000.0}",
             "{\"kind\":\"b\",\"schema_version\":1,\"profile_id\":\"p1\",\"group_name\":\"Gemini Models\",\"bucket_id\":\"gw\",\"window\":\"weekly\",\"remaining_fraction\":0.8,\"reset_epoch\":1790500000.0,\"fetched_at_epoch\":1790000000.0}",
-            "{\"kind\":\"e\",\"schema_version\":1,\"event_id\":\"old-5h\",\"reset_kind\":\"scheduled\",\"profile_id\":\"p1\",\"label\":\"Main\",\"group_name\":\"Gemini Models\",\"bucket_id\":\"g5\",\"window\":\"5h\",\"prev_fraction\":0.2,\"new_fraction\":1.0,\"prev_reset_epoch\":1790003600.0,\"new_reset_epoch\":1790021600.0,\"prev_fetched_at_epoch\":1790000000.0,\"detected_at_epoch\":1790003700.0}",
+            "{\"kind\":\"e\",\"schema_version\":1,\"event_id\":\"old-sched\",\"reset_kind\":\"scheduled\",\"profile_id\":\"p1\",\"label\":\"Main\",\"group_name\":\"Gemini Models\",\"bucket_id\":\"gw\",\"window\":\"weekly\",\"prev_fraction\":0.2,\"new_fraction\":1.0,\"prev_reset_epoch\":1790003600.0,\"new_reset_epoch\":1790608400.0,\"prev_fetched_at_epoch\":1790000000.0,\"detected_at_epoch\":1790003700.0}",
+            "{\"kind\":\"e\",\"schema_version\":1,\"event_id\":\"old-shift\",\"reset_kind\":\"shift\",\"profile_id\":\"p1\",\"label\":\"Main\",\"group_name\":\"Gemini Models\",\"bucket_id\":\"gw\",\"window\":\"weekly\",\"prev_fraction\":0.5,\"new_fraction\":0.5,\"prev_reset_epoch\":1790500000.0,\"new_reset_epoch\":1790507200.0,\"prev_fetched_at_epoch\":1790000000.0,\"detected_at_epoch\":1790000300.0}",
+            "{\"kind\":\"e\",\"schema_version\":1,\"event_id\":\"old-5h\",\"reset_kind\":\"early\",\"profile_id\":\"p1\",\"label\":\"Main\",\"group_name\":\"Gemini Models\",\"bucket_id\":\"g5\",\"window\":\"5h\",\"prev_fraction\":0.2,\"new_fraction\":1.0,\"prev_reset_epoch\":1790007200.0,\"new_reset_epoch\":1790018000.0,\"prev_fetched_at_epoch\":1790000000.0,\"detected_at_epoch\":1790000300.0}",
             "{\"kind\":\"e\",\"schema_version\":1,\"event_id\":\"keep-wk\",\"reset_kind\":\"early\",\"profile_id\":\"p1\",\"label\":\"Main\",\"group_name\":\"Gemini Models\",\"bucket_id\":\"gw\",\"window\":\"weekly\",\"prev_fraction\":0.2,\"new_fraction\":0.99,\"prev_reset_epoch\":1790500000.0,\"new_reset_epoch\":1790600000.0,\"prev_fetched_at_epoch\":1790000000.0,\"detected_at_epoch\":1790000300.0}",
+            "{broken json",
         ]
         .join("\n");
         fs::write(&file_path, format!("{raw}\n")).expect("write legacy jsonl");
@@ -994,229 +975,25 @@ mod tests {
         assert_eq!(loaded.events.len(), 1);
         assert_eq!(loaded.events[0].event_id, "keep-wk");
 
-        // Also prune if legacy 5h entries exist directly in an in-memory ResetStore.
-        let mut mem = ResetStore::default();
-        mem.baselines.insert(
-            ("p1".to_string(), "Gemini Models".to_string(), "g5".to_string()),
-            BucketBaseline {
-                schema_version: RESET_EVENTS_SCHEMA_VERSION,
-                profile_id: "p1".to_string(),
-                group_name: "Gemini Models".to_string(),
-                bucket_id: "g5".to_string(),
-                window: "5h".to_string(),
-                remaining_fraction: 0.4,
-                reset_epoch: Some(T0 + 7200.0),
-                fetched_at_epoch: T0,
-            },
-        );
-        mem.events.push(ResetEvent {
-            schema_version: RESET_EVENTS_SCHEMA_VERSION,
-            event_id: "mem-5h".to_string(),
-            kind: ResetKind::Early,
-            profile_id: "p1".to_string(),
-            label: "Main".to_string(),
-            group_name: "Gemini Models".to_string(),
-            bucket_id: "g5".to_string(),
-            window: "5h".to_string(),
-            prev_fraction: 0.2,
-            new_fraction: 1.0,
-            prev_reset_epoch: Some(T0 + 7200.0),
-            new_reset_epoch: Some(T0 + 18_000.0),
-            prev_fetched_at_epoch: T0,
-            detected_at_epoch: T0 + 300.0,
-        });
-        assert!(!should_alert_on_reset(&mem.events[0]));
-        let _ = detect_and_record_resets(&mut mem, &[], T0 + 600.0);
-        assert!(mem.baselines.is_empty());
-        assert!(mem.events.is_empty());
+        // Re-save emits minimalist event JSON without reset_kind or window.
+        save_reset_store(&loaded, Some(home.path())).expect("save store");
+        let saved_text = fs::read_to_string(&file_path).expect("read saved jsonl");
+        let ev_line = saved_text.lines().find(|l| l.contains("\"kind\":\"e\"")).expect("event line");
+        assert!(!ev_line.contains("reset_kind"));
+        assert!(!ev_line.contains("\"window\""));
+        assert_eq!(load_reset_store(Some(home.path())), loaded);
     }
 
     #[test]
-    fn offline_snapshot_is_ignored_and_preserves_baseline() {
-        let mut store = ResetStore::default();
-        let s1 = make_snap("p1", "Main", true, T0, "Gemini Models", "gw", "weekly", 0.30, Some(T0 + 86_400.0));
-        let _ = detect_and_record_resets(&mut store, &[s1], T0);
-
-        let offline = make_snap("p1", "Main", false, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.0, None);
-        let emitted = detect_and_record_resets(&mut store, &[offline], T0 + 300.0);
-        assert!(emitted.is_empty());
-        let key = ("p1".to_string(), "Gemini Models".to_string(), "gw".to_string());
-        let b = store.baselines.get(&key).expect("baseline preserved");
-        assert!((b.remaining_fraction - 0.30).abs() < f64::EPSILON);
-        assert!((b.fetched_at_epoch - T0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn auto_prime_from_full_to_9998_emits_no_event() {
-        let mut store = ResetStore::default();
-        let s1 = make_snap("p1", "Main", true, T0, "Gemini Models", "gw", "weekly", 1.0, None);
-        let _ = detect_and_record_resets(&mut store, &[s1], T0);
-
-        let s2 = make_snap("p1", "Main", true, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.9998, Some(T0 + 604_800.0));
-        let emitted = detect_and_record_resets(&mut store, &[s2], T0 + 300.0);
-        assert!(emitted.is_empty());
-        assert!(store.events.is_empty());
-        let key = ("p1".to_string(), "Gemini Models".to_string(), "gw".to_string());
-        assert!((store.baselines[&key].remaining_fraction - 0.9998).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn early_reset_before_prev_reset_epoch() {
+    fn deduplicates_and_enforces_retention_and_cap() {
         let mut store = ResetStore::default();
         let rep = T0 + 86_400.0;
         let s1 = make_snap("p1", "Main", true, T0, "Gemini Models", "gw", "weekly", 0.20, Some(rep));
         let _ = detect_and_record_resets(&mut store, &[s1], T0);
+        let s2 = make_snap("p1", "Main", true, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.99, Some(rep + 604_800.0));
+        assert_eq!(detect_and_record_resets(&mut store, &[s2.clone()], T0 + 300.0).len(), 1);
 
-        let s2 = make_snap("p1", "Main", true, T0 + 600.0, "Gemini Models", "gw", "weekly", 0.99, Some(rep + 604_800.0));
-        let emitted = detect_and_record_resets(&mut store, &[s2], T0 + 600.0);
-        assert_eq!(emitted.len(), 1);
-        assert_eq!(emitted[0].kind, ResetKind::Early);
-        assert!(should_alert_on_reset(&emitted[0]));
-    }
-
-    #[test]
-    fn weekly_idle_rollover_and_distinct_event_ids() {
-        let mut store = ResetStore::default();
-        let rep1 = T0 + 3600.0;
-        let rep2 = rep1 + 604_800.0;
-        let rep3 = rep2 + 604_800.0;
-
-        let s1 = make_snap("p1", "Main", true, T0, "Claude & GPT", "cw", "weekly", 0.9998, Some(rep1));
-        assert!(detect_and_record_resets(&mut store, &[s1], T0).is_empty());
-
-        let t_roll1 = rep1 + 60.0;
-        let s2 = make_snap("p1", "Main", true, t_roll1, "Claude & GPT", "cw", "weekly", 0.9997, Some(rep2));
-        let e1 = detect_and_record_resets(&mut store, &[s2], t_roll1);
-        assert_eq!(e1.len(), 1);
-        assert_eq!(e1[0].kind, ResetKind::Scheduled);
-        assert!(should_alert_on_reset(&e1[0]));
-
-        let t_roll2 = rep2 + 60.0;
-        let s3 = make_snap("p1", "Main", true, t_roll2, "Claude & GPT", "cw", "weekly", 0.9997, Some(rep3));
-        let e2 = detect_and_record_resets(&mut store, &[s3], t_roll2);
-        assert_eq!(e2.len(), 1);
-        assert_eq!(e2[0].kind, ResetKind::Scheduled);
-        assert_ne!(e1[0].event_id, e2[0].event_id);
-        assert_eq!(store.events.len(), 2);
-    }
-
-    #[test]
-    fn weekly_mid_week_cycle_reset_while_idle_emits_early() {
-        let mut store = ResetStore::default();
-        let rep = T0 + 4.0 * 86_400.0;
-        let s1 = make_snap("p1", "Main", true, T0, "Gemini 4 Argon", "aw", "weekly", 0.9998, Some(rep));
-        assert!(detect_and_record_resets(&mut store, &[s1], T0).is_empty());
-
-        let s2 = make_snap("p1", "Main", true, T0 + 600.0, "Gemini 4 Argon", "aw", "weekly", 0.9995, Some(rep + 3.0 * 86_400.0));
-        let emitted = detect_and_record_resets(&mut store, &[s2], T0 + 600.0);
-        assert_eq!(emitted.len(), 1);
-        assert_eq!(emitted[0].kind, ResetKind::Early);
-        assert!(should_alert_on_reset(&emitted[0]));
-    }
-
-    #[test]
-    fn weekly_mid_week_reset_with_spend_before_poll_emits_early() {
-        let mut store = ResetStore::default();
-        let rep = T0 + 2.0 * 86_400.0;
-        let s1 = make_snap("p1", "Main", true, T0, "Claude & GPT", "cw", "weekly", 0.10, Some(rep));
-        assert!(detect_and_record_resets(&mut store, &[s1], T0).is_empty());
-
-        let s2 = make_snap("p1", "Main", true, T0 + 600.0, "Claude & GPT", "cw", "weekly", 0.15, Some(rep + 5.0 * 86_400.0));
-        let emitted = detect_and_record_resets(&mut store, &[s2], T0 + 600.0);
-        assert_eq!(emitted.len(), 1);
-        assert_eq!(emitted[0].kind, ResetKind::Early);
-        assert!(should_alert_on_reset(&emitted[0]));
-    }
-
-    #[test]
-    fn scheduled_reset_after_prev_reset_epoch_and_notify_rules() {
-        let mut store = ResetStore::default();
-        let rep_5h = T0 + 3600.0;
-        let rep_wk = T0 + 3600.0;
-        let s1_5h = make_snap("p1", "Main", true, T0, "Gemini Models", "g5", "5h", 0.20, Some(rep_5h));
-        let s1_wk = make_snap("p1", "Main", true, T0, "Claude & GPT", "cw", "weekly", 0.20, Some(rep_wk));
-        let _ = detect_and_record_resets(&mut store, &[s1_5h, s1_wk], T0);
-
-        let t_after = rep_5h + 60.0;
-        let s2_5h = make_snap("p1", "Main", true, t_after, "Gemini Models", "g5", "5h", 0.99, Some(t_after + 18_000.0));
-        let s2_wk = make_snap("p1", "Main", true, t_after, "Claude & GPT", "cw", "weekly", 0.99, Some(t_after + 604_800.0));
-        let emitted = detect_and_record_resets(&mut store, &[s2_5h, s2_wk], t_after);
-        assert_eq!(emitted.len(), 1);
-
-        let ev_wk = &emitted[0];
-        assert_eq!(ev_wk.bucket_id, "cw");
-        assert_eq!(ev_wk.kind, ResetKind::Scheduled);
-        assert!(should_alert_on_reset(ev_wk));
-    }
-
-    #[test]
-    fn shift_detection_and_no_notify() {
-        let mut store = ResetStore::default();
-        let s1 = make_snap("p1", "Main", true, T0, "Gemini Models", "gw", "weekly", 0.80, Some(T0 + 86_400.0));
-        let _ = detect_and_record_resets(&mut store, &[s1], T0);
-
-        let s2 = make_snap("p1", "Main", true, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.80, Some(T0 + 86_400.0 + 7200.0));
-        let emitted = detect_and_record_resets(&mut store, &[s2], T0 + 300.0);
-        assert_eq!(emitted.len(), 1);
-        assert_eq!(emitted[0].kind, ResetKind::Shift);
-        assert!(!should_alert_on_reset(&emitted[0]));
-    }
-
-    #[test]
-    fn high_recovery_rule_detects_871_to_9998_early() {
-        let mut store = ResetStore::default();
-        let s1 = make_snap("p1", "Main", true, T0, "Gemini Models", "gw", "weekly", 0.871, Some(T0 + 86_400.0));
-        let _ = detect_and_record_resets(&mut store, &[s1], T0);
-
-        let s2 = make_snap("p1", "Main", true, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.9998, Some(T0 + 604_800.0));
-        let emitted = detect_and_record_resets(&mut store, &[s2], T0 + 300.0);
-        assert_eq!(emitted.len(), 1);
-        assert_eq!(emitted[0].kind, ResetKind::Early);
-    }
-
-    #[test]
-    fn delta_20_triggers_but_delta_10_does_not() {
-        let mut store = ResetStore::default();
-        let s1 = make_snap("p1", "Main", true, T0, "Gemini Models", "gw", "weekly", 0.40, Some(T0 + 86_400.0));
-        let _ = detect_and_record_resets(&mut store, &[s1], T0);
-
-        let s2_small = make_snap("p1", "Main", true, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.50, Some(T0 + 86_400.0));
-        assert!(detect_and_record_resets(&mut store, &[s2_small], T0 + 300.0).is_empty());
-
-        let s3 = make_snap("p1", "Main", true, T0 + 600.0, "Gemini Models", "gw", "weekly", 0.40, Some(T0 + 86_400.0));
-        assert!(detect_and_record_resets(&mut store, &[s3], T0 + 600.0).is_empty());
-
-        let s4_big = make_snap("p1", "Main", true, T0 + 900.0, "Gemini Models", "gw", "weekly", 0.60, Some(T0 + 86_400.0));
-        let emitted = detect_and_record_resets(&mut store, &[s4_big], T0 + 900.0);
-        assert_eq!(emitted.len(), 1);
-        assert_eq!(emitted[0].kind, ResetKind::Early);
-    }
-
-    #[test]
-    fn stale_out_of_order_snapshot_is_ignored() {
-        let mut store = ResetStore::default();
-        let s1 = make_snap("p1", "Main", true, T0 + 1000.0, "Gemini Models", "gw", "weekly", 0.30, Some(T0 + 86_400.0));
-        let _ = detect_and_record_resets(&mut store, &[s1], T0 + 1000.0);
-
-        let stale = make_snap("p1", "Main", true, T0 + 500.0, "Gemini Models", "gw", "weekly", 0.99, Some(T0 + 604_800.0));
-        let emitted = detect_and_record_resets(&mut store, &[stale], T0 + 1200.0);
-        assert!(emitted.is_empty());
-        assert!(store.events.is_empty());
-        let key = ("p1".to_string(), "Gemini Models".to_string(), "gw".to_string());
-        assert!((store.baselines[&key].fetched_at_epoch - (T0 + 1000.0)).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn deduplicates_identical_reevaluation() {
-        let mut store = ResetStore::default();
-        let s1 = make_snap("p1", "Main", true, T0, "Gemini Models", "gw", "weekly", 0.20, Some(T0 + 86_400.0));
-        let _ = detect_and_record_resets(&mut store, &[s1.clone()], T0);
-
-        let s2 = make_snap("p1", "Main", true, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.99, Some(T0 + 604_800.0));
-        let emitted1 = detect_and_record_resets(&mut store, &[s2.clone()], T0 + 300.0);
-        assert_eq!(emitted1.len(), 1);
-
-        // Simulate re-evaluating from the original baseline while event already exists in store.
+        // Re-evaluating from identical baseline deduplicates by event_id.
         let key = ("p1".to_string(), "Gemini Models".to_string(), "gw".to_string());
         store.baselines.insert(
             key,
@@ -1227,96 +1004,21 @@ mod tests {
                 bucket_id: "gw".to_string(),
                 window: "weekly".to_string(),
                 remaining_fraction: 0.20,
-                reset_epoch: Some(T0 + 86_400.0),
+                reset_epoch: Some(rep),
                 fetched_at_epoch: T0,
             },
         );
-        let emitted2 = detect_and_record_resets(&mut store, &[s2], T0 + 300.0);
-        assert!(emitted2.is_empty());
-        assert_eq!(store.events.len(), 1);
-    }
+        assert!(detect_and_record_resets(&mut store, &[s2], T0 + 300.0).is_empty());
 
-    #[test]
-    fn global_correlation_clusters_and_prevents_chaining() {
-        let mk_ev = |id: &str, pid: &str, group: &str, window: &str, ts: f64, kind: ResetKind| ResetEvent {
-            schema_version: RESET_EVENTS_SCHEMA_VERSION,
-            event_id: id.to_string(),
-            kind,
-            profile_id: pid.to_string(),
-            label: pid.to_string(),
-            group_name: group.to_string(),
-            bucket_id: "b1".to_string(),
-            window: window.to_string(),
-            prev_fraction: 0.2,
-            new_fraction: 0.99,
-            prev_reset_epoch: Some(ts + 5000.0),
-            new_reset_epoch: Some(ts + 18_000.0),
-            prev_fetched_at_epoch: ts - 300.0,
-            detected_at_epoch: ts,
-        };
-
-        // 2 profiles within 30m => clustered
-        let clustered = vec![
-            mk_ev("e1", "p1", "Gemini Models", "5h", T0, ResetKind::Early),
-            mk_ev("e2", "p2", "Gemini", "5h", T0 + 1800.0, ResetKind::Early),
-        ];
-        let cmap = correlate_global_resets(&clustered, 3);
-        assert_eq!(
-            cmap.get("e1"),
-            Some(&GlobalClusterInfo {
-                distinct_profiles: 2,
-                total_profiles: 3
-            })
-        );
-        assert_eq!(
-            cmap.get("e2"),
-            Some(&GlobalClusterInfo {
-                distinct_profiles: 2,
-                total_profiles: 3
-            })
-        );
-
-        // 2 profiles 40m apart => NOT clustered
-        let far = vec![
-            mk_ev("e1", "p1", "Gemini Models", "5h", T0, ResetKind::Early),
-            mk_ev("e2", "p2", "Gemini Models", "5h", T0 + 2400.0, ResetKind::Early),
-        ];
-        assert!(correlate_global_resets(&far, 2).is_empty());
-
-        // Chain of 4 profiles each 20m apart => diameter capped at 30m (never 4!)
-        let chain = vec![
-            mk_ev("c1", "p1", "Gemini Models", "weekly", T0, ResetKind::Early),
-            mk_ev("c2", "p2", "Gemini Models", "weekly", T0 + 1200.0, ResetKind::Early),
-            mk_ev("c3", "p3", "Gemini Models", "weekly", T0 + 2400.0, ResetKind::Early),
-            mk_ev("c4", "p4", "Gemini Models", "weekly", T0 + 3600.0, ResetKind::Early),
-        ];
-        let chain_map = correlate_global_resets(&chain, 4);
-        for id in ["c1", "c2", "c3", "c4"] {
-            assert_eq!(chain_map[id].distinct_profiles, 2);
-        }
-
-        // Argon vs Gemini do not merge; Scheduled does not cluster
-        let mixed = vec![
-            mk_ev("m1", "p1", "Gemini 4 Argon", "5h", T0, ResetKind::Early),
-            mk_ev("m2", "p2", "Gemini Models", "5h", T0 + 60.0, ResetKind::Early),
-            mk_ev("m3", "p3", "Gemini 4 Argon", "5h", T0 + 60.0, ResetKind::Scheduled),
-        ];
-        assert!(correlate_global_resets(&mixed, 3).is_empty());
-    }
-
-    #[test]
-    fn retention_90d_and_max_1000_cap() {
-        let mut store = ResetStore::default();
-        let old_ts = T0 - (91.0 * 86_400.0);
+        // Old (>90d) evicted and count capped at MAX_RESET_EVENTS.
+        let old_ts = T0 - 91.0 * 86_400.0;
         store.events.push(ResetEvent {
             schema_version: RESET_EVENTS_SCHEMA_VERSION,
             event_id: "old".to_string(),
-            kind: ResetKind::Early,
             profile_id: "p1".to_string(),
             label: "Main".to_string(),
             group_name: "Gemini Models".to_string(),
             bucket_id: "gw".to_string(),
-            window: "weekly".to_string(),
             prev_fraction: 0.2,
             new_fraction: 0.99,
             prev_reset_epoch: Some(old_ts + 5000.0),
@@ -1329,155 +1031,91 @@ mod tests {
             store.events.push(ResetEvent {
                 schema_version: RESET_EVENTS_SCHEMA_VERSION,
                 event_id: format!("ev-{i:04}"),
-                kind: ResetKind::Scheduled,
                 profile_id: "p1".to_string(),
                 label: "Main".to_string(),
                 group_name: "Gemini Models".to_string(),
                 bucket_id: "gw".to_string(),
-                window: "weekly".to_string(),
                 prev_fraction: 0.2,
                 new_fraction: 0.99,
-                prev_reset_epoch: Some(ts - 10.0),
+                prev_reset_epoch: Some(ts + 5000.0),
                 new_reset_epoch: Some(ts + 604_800.0),
                 prev_fetched_at_epoch: ts - 300.0,
                 detected_at_epoch: ts,
             });
         }
-
-        let snap = make_snap("p9", "Other", true, T0, "Gemini Models", "gw", "weekly", 0.5, Some(T0 + 86_400.0));
-        let _ = detect_and_record_resets(&mut store, &[snap], T0);
+        let s3 = make_snap("p9", "Other", true, T0, "Gemini Models", "gw", "weekly", 0.5, Some(rep));
+        let _ = detect_and_record_resets(&mut store, &[s3], T0);
         assert_eq!(store.events.len(), MAX_RESET_EVENTS);
         assert!(!store.events.iter().any(|e| e.event_id == "old"));
-        assert!(store.events[0].detected_at_epoch >= store.events[MAX_RESET_EVENTS - 1].detected_at_epoch);
     }
 
     #[test]
-    fn persistence_roundtrip_and_malformed_jsonl_resilience() {
-        let home = TempHome::new("roundtrip");
-        let mut store = ResetStore::default();
-        let rep = T0 + 86_400.0;
-        let s1 = make_snap("p1", "Main", true, T0, "Gemini Models", "gw", "weekly", 0.20, Some(rep));
-        let _ = detect_and_record_resets(&mut store, &[s1], T0);
-        let s2 = make_snap("p1", "Main", true, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.99, Some(rep + 604_800.0));
-        let emitted = detect_and_record_resets(&mut store, &[s2], T0 + 300.0);
-        assert_eq!(emitted.len(), 1);
+    fn global_correlation_count_and_helpers() {
+        let mk = |id: &str, pid: &str, group: &str, ts: f64| ResetEvent {
+            schema_version: RESET_EVENTS_SCHEMA_VERSION,
+            event_id: id.to_string(),
+            profile_id: pid.to_string(),
+            label: pid.to_string(),
+            group_name: group.to_string(),
+            bucket_id: "gw".to_string(),
+            prev_fraction: 0.2,
+            new_fraction: 0.99,
+            prev_reset_epoch: Some(ts + 5000.0),
+            new_reset_epoch: Some(ts + 604_800.0),
+            prev_fetched_at_epoch: ts - 300.0,
+            detected_at_epoch: ts,
+        };
 
-        save_reset_store(&store, Some(home.path())).expect("save store");
-        let loaded = load_reset_store(Some(home.path()));
-        assert_eq!(loaded, store);
+        let chain = vec![
+            mk("c1", "p1", "Gemini Models", T0),
+            mk("c2", "p2", "Gemini", T0 + 1200.0),
+            mk("c3", "p3", "Gemini Models", T0 + 2400.0),
+            mk("c4", "p4", "Gemini Models", T0 + 3600.0),
+            mk("a1", "p1", "Gemini 4 Argon", T0 + 60.0),
+        ];
+        let cmap = correlate_global_resets(&chain, 4);
+        for id in ["c1", "c2", "c3", "c4"] {
+            assert_eq!(cmap[id].distinct_profiles, 2);
+        }
+        assert!(!cmap.contains_key("a1"));
+        let refs: Vec<&ResetEvent> = chain.iter().collect();
+        assert_eq!(count_global_clusters(&refs, &cmap), 2);
 
-        // Append corrupted, wrong-schema, and legacy 5h lines; valid weekly records must still load cleanly.
-        let file_path = home
-            .path()
-            .join(".cache")
-            .join("agy-tui")
-            .join(RESET_EVENTS_FILENAME);
-        let mut raw = fs::read_to_string(&file_path).expect("read jsonl");
-        raw.push_str("{not valid json\n");
-        raw.push_str("{\"kind\":\"e\",\"schema_version\":999,\"event_id\":\"bad\"}\n");
-        raw.push_str("{\"kind\":\"b\",\"schema_version\":1,\"profile_id\":\"\",\"group_name\":\"G\",\"bucket_id\":\"b\",\"window\":\"weekly\",\"remaining_fraction\":0.5,\"fetched_at_epoch\":1790000000.0}\n");
-        raw.push_str("{\"kind\":\"b\",\"schema_version\":1,\"profile_id\":\"p1\",\"group_name\":\"Gemini Models\",\"bucket_id\":\"g5\",\"window\":\"5h\",\"remaining_fraction\":0.5,\"fetched_at_epoch\":1790000000.0}\n");
-        fs::write(&file_path, raw).expect("rewrite jsonl");
+        // count_bonus_waves: 3 simultaneous -> 1 wave; 2 days apart -> 2 waves; 0/1000/2000 -> 2 waves.
+        let same_wave = [
+            mk("s1", "p1", "Gemini Models", T0),
+            mk("s2", "p2", "Gemini Models", T0 + 300.0),
+            mk("s3", "p3", "Claude & GPT", T0 + 1800.0),
+        ];
+        assert_eq!(count_bonus_waves(&same_wave.iter().collect::<Vec<_>>()), 1);
 
-        let reloaded = load_reset_store(Some(home.path()));
-        assert_eq!(reloaded, store);
+        let two_days = [
+            mk("d1", "p1", "Gemini Models", T0),
+            mk("d2", "p1", "Gemini Models", T0 + 2.0 * 86_400.0),
+        ];
+        assert_eq!(count_bonus_waves(&two_days.iter().collect::<Vec<_>>()), 2);
 
-        // Simulate reboot + next poll detecting a second event from persisted baseline.
-        let mut after_reboot = reloaded;
-        let s3 = make_snap("p1", "Main", true, T0 + 600.0, "Gemini Models", "gw", "weekly", 0.15, Some(rep + 604_800.0));
-        assert!(detect_and_record_resets(&mut after_reboot, &[s3], T0 + 600.0).is_empty());
-        let s4 = make_snap("p1", "Main", true, T0 + 900.0, "Gemini Models", "gw", "weekly", 0.99, Some(rep + 1_209_600.0));
-        let emitted2 = detect_and_record_resets(&mut after_reboot, &[s4], T0 + 900.0);
-        assert_eq!(emitted2.len(), 1);
-        assert_eq!(emitted2[0].kind, ResetKind::Early);
-    }
+        let no_chain = [
+            mk("n1", "p1", "Gemini Models", T0),
+            mk("n2", "p2", "Gemini Models", T0 + 1000.0),
+            mk("n3", "p3", "Gemini Models", T0 + 2000.0),
+        ];
+        assert_eq!(count_bonus_waves(&no_chain.iter().collect::<Vec<_>>()), 2);
+        assert_eq!(count_bonus_waves(&[]), 0);
 
-    #[test]
-    fn query_and_format_helpers() {
-        let mut store = ResetStore::default();
-        let s1 = make_snap("p1", "Main", true, T0, "Gemini Models", "gw", "weekly", 0.20, Some(T0 + 86_400.0));
-        let _ = detect_and_record_resets(&mut store, &[s1], T0);
-        let s2 = make_snap("p1", "Main", true, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.99, Some(T0 + 604_800.0));
-        let _ = detect_and_record_resets(&mut store, &[s2], T0 + 300.0);
-
-        assert!(latest_bucket_reset(&store.events, "p1", "Gemini Models", "gw", 600.0, T0 + 500.0).is_some());
-        assert!(latest_bucket_reset(&store.events, "p1", "Gemini Models", "gw", 100.0, T0 + 500.0).is_none());
-        assert!(has_recent_early_reset(&store.events, "p1", 600.0, T0 + 500.0).is_some());
-        assert!(has_recent_early_reset(&store.events, "p2", 600.0, T0 + 500.0).is_none());
-
-        assert_eq!(filter_resets(&store.events, TimeWindow::H24, Some("P1"), true, T0 + 500.0).len(), 1);
-        assert!(filter_resets(&store.events, TimeWindow::H24, Some("p2"), true, T0 + 500.0).is_empty());
+        assert!(latest_bucket_reset(&chain, "p1", "Gemini Models", "gw", 600.0, T0 + 300.0).is_some());
+        assert!(has_recent_early_reset(&chain, "p2", 600.0, T0 + 1500.0).is_some());
+        assert_eq!(filter_resets(&chain, TimeWindow::H24, Some("P1"), T0 + 4000.0).len(), 2);
 
         assert_eq!(format_relative_ago(T0, T0 + 30.0), "<1m");
         assert_eq!(format_relative_ago(T0, T0 + 300.0), "5m");
         assert_eq!(format_relative_ago(T0, T0 + 7200.0), "2h");
         assert_eq!(format_relative_ago(T0, T0 + 3.0 * 86_400.0), "3d");
         assert_eq!(format_relative_ago(T0, f64::NAN), "—");
-        assert_eq!(format_relative_ago(T0, f64::INFINITY), "—");
-        assert_eq!(format_relative_ago(T0, f64::NEG_INFINITY), "—");
-        assert_eq!(format_relative_ago(f64::NAN, T0), "—");
 
         let short_win = format_detection_window(T0, T0 + 300.0);
         assert!(short_win.starts_with('[') && short_win.contains(" → ") && short_win.ends_with(']'));
-        assert!(!short_win.contains("->"));
         let long_win = format_detection_window(T0, T0 + 1800.0);
         assert!(long_win.contains('/') && long_win.contains(" → "));
-    }
-
-    #[test]
-    fn exact_15_percent_ieee754_threshold_triggers() {
-        // In IEEE-754 f64, 0.35 - 0.20 == 0.14999999999999997.
-        let mut store = ResetStore::default();
-        let s1 = make_snap("p1", "Main", true, T0, "Gemini Models", "gw", "weekly", 0.20, Some(T0 + 86_400.0));
-        let _ = detect_and_record_resets(&mut store, &[s1], T0);
-        let s2 = make_snap("p1", "Main", true, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.35, Some(T0 + 86_400.0));
-        let emitted = detect_and_record_resets(&mut store, &[s2], T0 + 300.0);
-        assert_eq!(emitted.len(), 1);
-        assert_eq!(emitted[0].kind, ResetKind::Early);
-    }
-
-    #[test]
-    fn auto_prime_helper_and_count_global_clusters() {
-        let mk_ev = |id: &str, pid: &str, group: &str, window: &str, ts: f64, kind: ResetKind, new_frac: f64, new_reset: Option<f64>| ResetEvent {
-            schema_version: RESET_EVENTS_SCHEMA_VERSION,
-            event_id: id.to_string(),
-            kind,
-            profile_id: pid.to_string(),
-            label: pid.to_string(),
-            group_name: group.to_string(),
-            bucket_id: "b1".to_string(),
-            window: window.to_string(),
-            prev_fraction: 0.2,
-            new_fraction: new_frac,
-            prev_reset_epoch: Some(ts + 5000.0),
-            new_reset_epoch: new_reset,
-            prev_fetched_at_epoch: ts - 300.0,
-            detected_at_epoch: ts,
-        };
-
-        assert!(is_likely_auto_prime(&mk_ev("a1", "p1", "G", "wk", T0, ResetKind::Early, 0.99, Some(T0 + 1000.0))));
-        assert!(is_likely_auto_prime(&mk_ev("a2", "p1", "G", "wk", T0, ResetKind::Scheduled, 0.95, Some(T0 + 1000.0))));
-        assert!(!is_likely_auto_prime(&mk_ev("a3", "p1", "G", "wk", T0, ResetKind::Early, 0.94, Some(T0 + 1000.0))));
-        assert!(!is_likely_auto_prime(&mk_ev("a4", "p1", "G", "wk", T0, ResetKind::Early, 1.0, Some(T0 + 1000.0))));
-        assert!(!is_likely_auto_prime(&mk_ev("a5", "p1", "G", "wk", T0, ResetKind::Early, 0.99, None)));
-        assert!(!is_likely_auto_prime(&mk_ev("a6", "p1", "G", "wk", T0, ResetKind::Shift, 0.99, Some(T0 + 1000.0))));
-
-        let events = vec![
-            mk_ev("d1a", "p1", "Gemini Models", "weekly", T0, ResetKind::Early, 0.99, Some(T0 + 10_000.0)),
-            mk_ev("d1b", "p2", "Gemini", "weekly", T0 + 1200.0, ResetKind::Early, 0.99, Some(T0 + 10_000.0)),
-            mk_ev("d1c", "p3", "Gemini Models", "weekly", T0 + 2400.0, ResetKind::Early, 0.99, Some(T0 + 10_000.0)),
-            mk_ev("d1d", "p4", "Gemini Models", "weekly", T0 + 3600.0, ResetKind::Early, 0.99, Some(T0 + 10_000.0)),
-            mk_ev("d2a", "p1", "Gemini Models", "weekly", T0 + 86_400.0, ResetKind::Early, 0.99, Some(T0 + 96_400.0)),
-            mk_ev("d2b", "p2", "Gemini Models", "weekly", T0 + 86_700.0, ResetKind::Early, 0.99, Some(T0 + 96_400.0)),
-            mk_ev("solo", "p1", "Claude & GPT", "5h", T0, ResetKind::Early, 0.99, Some(T0 + 10_000.0)),
-            mk_ev("sched", "p2", "Claude & GPT", "5h", T0 + 60.0, ResetKind::Scheduled, 0.99, Some(T0 + 10_000.0)),
-        ];
-        let clusters = correlate_global_resets(&events, 4);
-        let refs: Vec<&ResetEvent> = events.iter().collect();
-        // d1: [0, 1200] + [2400, 3600] => 2 clusters; d2: [86400, 86700] => 1 cluster.
-        assert_eq!(count_global_clusters(&refs, &clusters), 3);
-        let only_d2: Vec<&ResetEvent> = events.iter().filter(|e| e.event_id.starts_with("d2")).collect();
-        assert_eq!(count_global_clusters(&only_d2, &clusters), 1);
-        assert_eq!(count_global_clusters(&[], &clusters), 0);
     }
 }

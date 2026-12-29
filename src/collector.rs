@@ -1018,22 +1018,20 @@ impl QuotaCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resets::{ResetKind, RESET_EVENTS_SCHEMA_VERSION};
+    use crate::resets::RESET_EVENTS_SCHEMA_VERSION;
 
     fn mk_ev(idx: usize, ts: f64) -> ResetEvent {
         ResetEvent {
             schema_version: RESET_EVENTS_SCHEMA_VERSION,
             event_id: format!("ev-{idx:04}"),
-            kind: ResetKind::Early,
             profile_id: "p1".to_string(),
             label: "Main".to_string(),
             group_name: "Gemini Models".to_string(),
-            bucket_id: "g5".to_string(),
-            window: "5h".to_string(),
+            bucket_id: "gw".to_string(),
             prev_fraction: 0.2,
             new_fraction: 0.99,
             prev_reset_epoch: Some(ts + 5000.0),
-            new_reset_epoch: Some(ts + 18_000.0),
+            new_reset_epoch: Some(ts + 604_800.0),
             prev_fetched_at_epoch: ts - 300.0,
             detected_at_epoch: ts,
         }

@@ -3,15 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Local, Utc};
-use serde::Serialize;
 
 use crate::analytics::TimeWindow;
 use crate::collector::compute_recommendations;
 use crate::models::{now_epoch_secs, safe_epoch, safe_fraction, AccountSnapshot, BucketQuota, ProfileSpec};
 use crate::profiles::AppConfig;
 use crate::resets::{
-    count_global_clusters, format_relative_ago, has_recent_early_reset, is_likely_auto_prime,
-    GlobalClusterInfo, ResetEvent, ResetKind,
+    count_bonus_waves, count_global_clusters, format_detection_window, format_relative_ago,
+    has_recent_early_reset, latest_bucket_reset, GlobalClusterInfo, ResetEvent,
 };
 use crate::security::anonymize_home_path;
 
@@ -20,18 +19,10 @@ const BOLD: &str = "\x1b[1m";
 const DIM: &str = "\x1b[2m";
 
 const BOX_WIDTH: usize = 93;
-const EARLY_CARD_MAX_AGE_SECS: f64 = 24.0 * 3600.0;
-const BUCKET_CUE_MAX_AGE_SECS: f64 = 48.0 * 3600.0;
+const EARLY_BADGE_MAX_AGE_SECS: f64 = 48.0 * 3600.0;
+const EARLY_STRIP_7D_SECS: f64 = 7.0 * 86_400.0;
+const EARLY_STRIP_MAX_ROWS: usize = 3;
 const GAP_WARN_SECS: f64 = 900.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct ResetKpiSummary {
-    pub total: usize,
-    pub early: usize,
-    pub scheduled: usize,
-    pub shift: usize,
-    pub global_clusters: usize,
-}
 
 fn ansi_color(c: ratatui::style::Color) -> String {
     match c {
@@ -160,38 +151,13 @@ fn profile_early_badge(
     global_clusters: &BTreeMap<String, GlobalClusterInfo>,
     now_epoch: f64,
 ) -> Option<bool> {
-    has_recent_early_reset(events, profile_id, EARLY_CARD_MAX_AGE_SECS, now_epoch)?;
+    has_recent_early_reset(events, profile_id, EARLY_BADGE_MAX_AGE_SECS, now_epoch)?;
     let is_global = events.iter().any(|e| {
-        e.kind == ResetKind::Early
-            && e.profile_id == profile_id
-            && (now_epoch - e.detected_at_epoch) <= EARLY_CARD_MAX_AGE_SECS
+        e.profile_id == profile_id
+            && (now_epoch - e.detected_at_epoch) <= EARLY_BADGE_MAX_AGE_SECS
             && global_clusters.contains_key(&e.event_id)
     });
     Some(is_global)
-}
-
-fn latest_early_bucket_reset<'a>(
-    events: &'a [ResetEvent],
-    profile_id: &str,
-    group_name: &str,
-    bucket_id: &str,
-    max_age_secs: f64,
-    now_epoch: f64,
-) -> Option<&'a ResetEvent> {
-    events
-        .iter()
-        .filter(|e| {
-            e.kind == ResetKind::Early
-                && e.profile_id == profile_id
-                && e.group_name == group_name
-                && e.bucket_id == bucket_id
-                && (now_epoch - e.detected_at_epoch) <= max_age_secs
-        })
-        .max_by(|a, b| {
-            a.detected_at_epoch
-                .total_cmp(&b.detected_at_epoch)
-                .then_with(|| a.event_id.cmp(&b.event_id))
-        })
 }
 
 fn format_bucket_reset_cue_ansi(
@@ -203,21 +169,21 @@ fn format_bucket_reset_cue_ansi(
     now_epoch: f64,
     pal: &AnsiPalette,
 ) -> String {
-    let Some(ev) = latest_early_bucket_reset(
+    let Some(ev) = latest_bucket_reset(
         events,
         profile_id,
         group_name,
         bucket_id,
-        BUCKET_CUE_MAX_AGE_SECS,
+        EARLY_BADGE_MAX_AGE_SECS,
         now_epoch,
     ) else {
         return String::new();
     };
     let ago = format_relative_ago(ev.detected_at_epoch, now_epoch);
     if global_clusters.contains_key(&ev.event_id) {
-        format!(" {BOLD}{}· Reset {ago} ago (GLOBAL){RESET}", pal.blue)
+        format!(" {BOLD}{}· Global {ago} ago{RESET}", pal.blue)
     } else {
-        format!(" {BOLD}{}· Reset {ago} ago (EARLY){RESET}", pal.purple)
+        format!(" {BOLD}{}· Early {ago} ago{RESET}", pal.purple)
     }
 }
 
@@ -259,95 +225,81 @@ fn format_detected_local(epoch: f64) -> String {
         .to_string()
 }
 
-fn format_gap_duration(prev_epoch: f64, detected_epoch: f64) -> (String, bool) {
-    let gap = (detected_epoch - prev_epoch).max(0.0);
-    let is_long = gap > GAP_WARN_SECS;
-    (format_compact_span(gap), is_long)
-}
-
-fn format_short_bucket(group_name: &str, window: &str) -> String {
-    let lower = group_name.trim().to_ascii_lowercase();
-    let base = if lower.contains("argon") {
-        "Gemini 4 Arg".to_string()
-    } else if lower.contains("gemini") {
-        "Gemini".to_string()
-    } else if lower.contains("claude") || lower.contains("gpt") {
-        "Claude & GPT".to_string()
-    } else {
-        truncate_chars(group_name.trim(), 13)
+fn format_strip_when(ev: &ResetEvent, now_epoch: f64) -> String {
+    let gap = (ev.detected_at_epoch - ev.prev_fetched_at_epoch).abs();
+    if gap > GAP_WARN_SECS {
+        return format_detection_window(ev.prev_fetched_at_epoch, ev.detected_at_epoch);
+    }
+    let Some(ep) = safe_epoch(Some(ev.detected_at_epoch)).filter(|&t| t > 0.0) else {
+        return "—".to_string();
     };
-    let win_trimmed = window.trim();
-    let tag = if win_trimmed.is_empty() {
-        String::new()
-    } else if win_trimmed.eq_ignore_ascii_case("5h") {
-        "(5h)".to_string()
-    } else if win_trimmed.eq_ignore_ascii_case("weekly") {
-        "(wk)".to_string()
-    } else {
-        format!("({})", truncate_chars(win_trimmed, 4))
+    let Some(dt_utc) = DateTime::<Utc>::from_timestamp(ep.trunc() as i64, 0) else {
+        return "—".to_string();
     };
-    let combined = if tag.is_empty() {
-        base
+    let det_local = dt_utc.with_timezone(&Local);
+    let same_day = safe_epoch(Some(now_epoch))
+        .and_then(|n| DateTime::<Utc>::from_timestamp(n.trunc() as i64, 0))
+        .is_some_and(|n_utc| n_utc.with_timezone(&Local).date_naive() == det_local.date_naive());
+    if same_day {
+        det_local.format("%H:%M").to_string()
     } else {
-        format!("{base} {tag}")
-    };
-    truncate_chars(&combined, 17)
-}
-
-fn format_kind_label(
-    ev: &ResetEvent,
-    global: Option<GlobalClusterInfo>,
-    pal: &AnsiPalette,
-) -> (String, String) {
-    match ev.kind {
-        ResetKind::Early => match global {
-            Some(info) => (
-                format!("GLOBAL {}/{}", info.distinct_profiles, info.total_profiles),
-                format!("{BOLD}{}", pal.blue),
-            ),
-            None => ("EARLY".to_string(), format!("{BOLD}{}", pal.purple)),
-        },
-        ResetKind::Scheduled => {
-            if ev.window.eq_ignore_ascii_case("weekly") {
-                ("SCHED (wk)".to_string(), pal.green.clone())
-            } else {
-                ("SCHED (5h)".to_string(), pal.muted.clone())
-            }
-        }
-        ResetKind::Shift => ("SHIFT".to_string(), pal.muted.clone()),
+        det_local.format("%d/%m %H:%M").to_string()
     }
 }
 
-fn format_delta_note(ev: &ResetEvent) -> String {
-    match ev.kind {
-        ResetKind::Early => {
-            let mut note = match ev.prev_reset_epoch {
-                Some(prev_rep) => {
-                    format!(
-                        "{} early",
-                        format_compact_span((prev_rep - ev.detected_at_epoch).max(0.0))
-                    )
-                }
-                None => "early".to_string(),
-            };
-            if is_likely_auto_prime(ev) {
-                let pct = (safe_fraction(ev.new_fraction) * 100.0).round() as u8;
-                note.push_str(&format!(" · ~{pct}%"));
-            }
-            note
+fn format_gap_duration(prev_epoch: f64, detected_epoch: f64) -> (String, bool) {
+    let gap = (detected_epoch - prev_epoch).max(0.0);
+    (format_compact_span(gap), gap > GAP_WARN_SECS)
+}
+
+fn format_short_group(group_name: &str, max_chars: usize) -> String {
+    let lower = group_name.trim().to_ascii_lowercase();
+    let base = if lower.contains("argon") {
+        if max_chars <= 10 {
+            "Argon"
+        } else {
+            "Gemini 4 Argon"
         }
-        ResetKind::Scheduled => match ev.prev_reset_epoch {
-            Some(prev_rep) => format!("sched {}", format_detected_local(prev_rep)),
-            None => "scheduled".to_string(),
-        },
-        ResetKind::Shift => match (ev.prev_reset_epoch, ev.new_reset_epoch) {
-            (Some(prev_rep), Some(new_rep)) => {
-                let diff = new_rep - prev_rep;
-                let sign = if diff >= 0.0 { "+" } else { "-" };
-                format!("{sign}{} shift", format_compact_span(diff.abs()))
-            }
-            _ => "schedule shift".to_string(),
-        },
+    } else if lower.contains("gemini") {
+        "Gemini"
+    } else if lower.contains("claude") || lower.contains("gpt") {
+        "Claude & GPT"
+    } else {
+        group_name.trim()
+    };
+    truncate_chars(base, max_chars)
+}
+
+fn format_tag_label(
+    global: Option<GlobalClusterInfo>,
+    pal: &AnsiPalette,
+) -> (String, String) {
+    match global {
+        Some(info) => (
+            format!("GLOBAL {}/{}", info.distinct_profiles, info.total_profiles),
+            format!("{BOLD}{}", pal.blue),
+        ),
+        None => ("EARLY".to_string(), format!("{BOLD}{}", pal.purple)),
+    }
+}
+
+fn format_delta_pct(ev: &ResetEvent) -> String {
+    let prev_pct = (safe_fraction(ev.prev_fraction) * 100.0).round() as i32;
+    let new_pct = (safe_fraction(ev.new_fraction) * 100.0).round() as i32;
+    let delta = new_pct - prev_pct;
+    if delta >= 0 {
+        format!("+{delta}%")
+    } else {
+        format!("{delta}%")
+    }
+}
+
+fn format_early_note(ev: &ResetEvent) -> String {
+    match ev.prev_reset_epoch {
+        Some(prev_rep) if prev_rep > ev.detected_at_epoch => {
+            format!("{} early", format_compact_span(prev_rep - ev.detected_at_epoch))
+        }
+        _ => "early".to_string(),
     }
 }
 
@@ -361,32 +313,6 @@ fn format_header_border(title: &str) -> String {
 
 fn format_footer_border() -> String {
     format!("╰{}╯", "─".repeat(BOX_WIDTH.saturating_sub(2)))
-}
-
-/// Compute KPI totals over the provided (typically full filtered, pre-limit) slice of reset events.
-pub fn compute_reset_kpis(
-    events: &[&ResetEvent],
-    global_clusters: &BTreeMap<String, GlobalClusterInfo>,
-) -> ResetKpiSummary {
-    let mut early = 0usize;
-    let mut scheduled = 0usize;
-    let mut shift = 0usize;
-
-    for &ev in events {
-        match ev.kind {
-            ResetKind::Early => early += 1,
-            ResetKind::Scheduled => scheduled += 1,
-            ResetKind::Shift => shift += 1,
-        }
-    }
-
-    ResetKpiSummary {
-        total: events.len(),
-        early,
-        scheduled,
-        shift,
-        global_clusters: count_global_clusters(events, global_clusters),
-    }
 }
 
 fn format_snapshot_lines(
@@ -476,7 +402,7 @@ fn format_snapshot_lines(
             continue;
         }
 
-        let buckets_5h: Vec<(String, &str, &BucketQuota)> = snap
+        let buckets_5h: Vec<(String, &BucketQuota)> = snap
             .groups
             .iter()
             .flat_map(|g| {
@@ -484,28 +410,19 @@ fn format_snapshot_lines(
                 g.buckets
                     .iter()
                     .filter(|b| b.window == "5h")
-                    .map(move |b| (g_short.clone(), g.name.as_str(), b))
+                    .map(move |b| (g_short.clone(), b))
             })
             .collect();
         if !buckets_5h.is_empty() {
             lines.push(format!("{border_col}│{RESET} {BOLD}{blue}5-HOUR LIMIT{RESET}"));
-            for (g_short, g_name, b) in &buckets_5h {
+            for (g_short, b) in &buckets_5h {
                 let label_col = pad_right(g_short, 22);
                 let bar = render_bar(b.remaining_fraction, 10, &pal);
                 let pct_col = color_for_fraction(b.remaining_fraction, &pal);
                 let pct = b.remaining_pct();
-                let cue = format_bucket_reset_cue_ansi(
-                    reset_events,
-                    global_clusters,
-                    &snap.profile_id,
-                    g_name,
-                    &b.id,
-                    now_epoch,
-                    &pal,
-                );
-                let rst = format_bucket_reset_ansi(b, now_epoch, &pal, cue.is_empty());
+                let rst = format_bucket_reset_ansi(b, now_epoch, &pal, true);
                 lines.push(format!(
-                    "{border_col}│{RESET}   {text}{label_col}{RESET} {bar} {BOLD}{pct_col}{pct:3}%{RESET}  {rst}{cue}"
+                    "{border_col}│{RESET}   {text}{label_col}{RESET} {bar} {BOLD}{pct_col}{pct:3}%{RESET}  {rst}"
                 ));
             }
         }
@@ -551,6 +468,83 @@ fn format_snapshot_lines(
         lines.push(format!("{border_col}{}{RESET}", format_footer_border()));
     }
 
+    // Optional compact EARLY RESETS (7d) strip (max 3 rows, 0 extra lines when empty).
+    let cutoff_7d = (now_epoch - EARLY_STRIP_7D_SECS).max(0.0);
+    let mut recent_7d: Vec<&ResetEvent> = reset_events
+        .iter()
+        .filter(|e| e.detected_at_epoch >= cutoff_7d)
+        .collect();
+    if !recent_7d.is_empty() {
+        recent_7d.sort_by(|a, b| {
+            b.detected_at_epoch
+                .total_cmp(&a.detected_at_epoch)
+                .then_with(|| b.event_id.cmp(&a.event_id))
+        });
+        let total = recent_7d.len();
+        let shown = total.min(EARLY_STRIP_MAX_ROWS);
+        let waves_7d = count_bonus_waves(&recent_7d);
+        let strip_title = if waves_7d == total {
+            format!("EARLY RESETS (7d: {waves_7d} bonus)")
+        } else if total > shown {
+            format!("EARLY RESETS (7d: {waves_7d} bonus · {shown}/{total} events)")
+        } else {
+            format!("EARLY RESETS (7d: {waves_7d} bonus · {total} events)")
+        };
+        let strip_col = if recent_7d
+            .iter()
+            .take(shown)
+            .any(|e| global_clusters.contains_key(&e.event_id))
+        {
+            blue
+        } else {
+            purple
+        };
+        lines.push(format!("{BOLD}{strip_col}{}{RESET}", format_header_border(&strip_title)));
+        for ev in recent_7d.into_iter().take(shown) {
+            let ago = format!("{} ago", format_relative_ago(ev.detected_at_epoch, now_epoch));
+            let global = global_clusters.get(&ev.event_id).copied();
+            let (tag_raw, tag_ansi) = match global {
+                Some(info) => (
+                    format!("[GLOBAL {}/{}]", info.distinct_profiles, info.total_profiles),
+                    format!("{BOLD}{blue}"),
+                ),
+                None => ("[EARLY]".to_string(), format!("{BOLD}{purple}")),
+            };
+            let prev_pct = (safe_fraction(ev.prev_fraction) * 100.0).round() as u8;
+            let new_pct = (safe_fraction(ev.new_fraction) * 100.0).round() as u8;
+            let pct_part = format!("{prev_pct}%→{new_pct}%");
+            let delta_part = format!("({})", format_delta_pct(ev));
+            let when_part = format_strip_when(ev, now_epoch);
+            let prof_grp = format!(
+                "{} · {}",
+                truncate_chars(&ev.profile_id, 10),
+                format_short_group(&ev.group_name, 12)
+            );
+            let body_plain = format!(
+                "{}  {}  {}  {} {}  {}",
+                fit_col(&ago, 7),
+                tag_raw,
+                prof_grp,
+                pct_part,
+                delta_part,
+                when_part
+            );
+            let max_body = BOX_WIDTH.saturating_sub(4); // "│  " + body + end margin
+            if body_plain.chars().count() <= max_body {
+                lines.push(format!(
+                    "{BOLD}{strip_col}│{RESET}  {muted}{}{RESET}  {tag_ansi}{tag_raw}{RESET}  {text}{prof_grp}{RESET}  {text}{pct_part} {delta_part}{RESET}  {muted}{when_part}{RESET}",
+                    fit_col(&ago, 7)
+                ));
+            } else {
+                lines.push(format!(
+                    "{BOLD}{strip_col}│{RESET}  {text}{}{RESET}",
+                    truncate_chars(&body_plain, max_body)
+                ));
+            }
+        }
+        lines.push(format!("{BOLD}{strip_col}{}{RESET}", format_footer_border()));
+    }
+
     lines
 }
 
@@ -581,83 +575,69 @@ pub fn render_snapshot_with_resets_to_stdout(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn format_resets_lines(
     events: &[&ResetEvent],
     total_matching: usize,
     store_has_any: bool,
     global_clusters: &BTreeMap<String, GlobalClusterInfo>,
-    summary: &ResetKpiSummary,
     window: TimeWindow,
     profile_filter: Option<&str>,
-    early_only: bool,
     theme: &str,
 ) -> Vec<String> {
     let pal = AnsiPalette::for_theme(theme);
     let blue = &pal.blue;
     let cyan = &pal.cyan;
-    let green = &pal.green;
     let amber = &pal.amber;
     let purple = &pal.purple;
     let text = &pal.text;
     let muted = &pal.muted;
 
-    let mut suffix_parts = Vec::new();
-    if let Some(pf) = profile_filter.map(str::trim).filter(|s| !s.is_empty()) {
-        suffix_parts.push(format!("profile: {pf}"));
-    }
-    if early_only {
-        suffix_parts.push("early only".to_string());
-    }
-    let filter_suffix = if suffix_parts.is_empty() {
-        String::new()
-    } else {
-        format!(" · {}", suffix_parts.join(" · "))
+    let cluster_count = count_global_clusters(events, global_clusters);
+    let bonus_waves = count_bonus_waves(events);
+    let filter_suffix = match profile_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pf) => format!(" · profile: {pf}"),
+        None => String::new(),
     };
     let count_label = if total_matching > events.len() {
-        format!("{}/{} events", events.len(), total_matching)
+        format!("{}/{} early", events.len(), total_matching)
     } else if total_matching == 1 {
-        "1 event".to_string()
+        "1 early".to_string()
     } else {
-        format!("{total_matching} events")
+        format!("{total_matching} early")
     };
     let title = format!(
-        "AGY QUOTA RESET HISTORY ({count_label} · window: {}{filter_suffix})",
+        "AGY EARLY WEEKLY RESETS ({count_label} · window: {}{filter_suffix})",
         window.as_str()
     );
 
     let mut lines = Vec::new();
     lines.push(format!("{BOLD}{blue}{}{RESET}", format_header_border(&title)));
     lines.push(format!(
-        "{BOLD}{blue}│{RESET} {muted}Total:{RESET} {text}{}{RESET}   {muted}Early:{RESET} {BOLD}{purple}{}{RESET}   {muted}Scheduled:{RESET} {green}{}{RESET}   {muted}Shift:{RESET} {muted}{}{RESET}   {muted}Global:{RESET} {BOLD}{blue}{}{RESET}",
-        summary.total, summary.early, summary.scheduled, summary.shift, summary.global_clusters
+        "{BOLD}{blue}│{RESET} {muted}Bonus:{RESET} {BOLD}{purple}{bonus_waves}x{RESET}   {muted}Events:{RESET} {text}{total_matching}{RESET}   {muted}Global:{RESET} {BOLD}{blue}{cluster_count}{RESET}"
     ));
 
     if events.is_empty() {
-        if store_has_any {
-            lines.push(format!(
-                "{BOLD}{blue}│{RESET}   {DIM}{muted}No resets match current filter — widen -w or drop filters.{RESET}"
-            ));
+        let msg = if store_has_any {
+            "No early resets match current filter — widen -w or drop --profile."
         } else {
-            lines.push(format!(
-                "{BOLD}{blue}│{RESET}   {DIM}{muted}No weekly quota resets recorded yet — baseline seeded.{RESET}"
-            ));
-            lines.push(format!(
-                "{BOLD}{blue}│{RESET}   {DIM}{muted}Resets appear here after the next weekly recovery or cycle shift.{RESET}"
-            ));
-        }
+            "No early weekly resets recorded yet — tracking weekly baselines."
+        };
+        lines.push(format!("{BOLD}{blue}│{RESET}   {DIM}{muted}{msg}{RESET}"));
         lines.push(format!("{BOLD}{blue}{}{RESET}", format_footer_border()));
         return lines;
     }
 
+    // Column widths sum with separators inside BOX_WIDTH (93):
+    // 2 + 11 + 1 + 6 + 1 + 12 + 1 + 7 + 1 + 14 + 1 + 9 + 1 + 5 + 1 + 20 = 93
     lines.push(format!(
-        "{BOLD}{blue}│{RESET} {BOLD}{cyan}{} {} {} {} {} {} Note{RESET}",
+        "{BOLD}{blue}│{RESET} {BOLD}{cyan}{} {} {} {} {} {} {} Note{RESET}",
         pad_right("Detected", 11),
         pad_right("Gap", 6),
-        pad_right("Kind", 12),
+        pad_right("Tag", 12),
         pad_right("Prof", 7),
-        pad_right("Bucket", 17),
-        pad_right("Prev→New", 10),
+        pad_right("Group", 14),
+        pad_right("Prev→New", 9),
+        pad_right("Delta", 5),
     ));
 
     let mut has_long_gap = false;
@@ -669,18 +649,19 @@ fn format_resets_lines(
         }
         let gap_col = fit_col(&gap_raw, 6);
         let gap_ansi = if is_long { amber } else { muted };
-        let (kind_raw, kind_ansi) =
-            format_kind_label(ev, global_clusters.get(&ev.event_id).copied(), &pal);
-        let kind_col = fit_col(&kind_raw, 12);
+        let (tag_raw, tag_ansi) =
+            format_tag_label(global_clusters.get(&ev.event_id).copied(), &pal);
+        let tag_col = fit_col(&tag_raw, 12);
         let prof_col = fit_col(&ev.profile_id, 7);
-        let bucket_col = fit_col(&format_short_bucket(&ev.group_name, &ev.window), 17);
+        let group_col = fit_col(&format_short_group(&ev.group_name, 14), 14);
         let prev_pct = (safe_fraction(ev.prev_fraction) * 100.0).round() as u8;
         let new_pct = (safe_fraction(ev.new_fraction) * 100.0).round() as u8;
-        let change_col = pad_right(&format!("{prev_pct}%→{new_pct}%"), 10);
-        let note_col = truncate_chars(&format_delta_note(ev), 20);
+        let change_col = fit_col(&format!("{prev_pct}%→{new_pct}%"), 9);
+        let delta_col = fit_col(&format_delta_pct(ev), 5);
+        let note_col = truncate_chars(&format_early_note(ev), 20);
 
         lines.push(format!(
-            "{BOLD}{blue}│{RESET} {muted}{detected}{RESET} {gap_ansi}{gap_col}{RESET} {kind_ansi}{kind_col}{RESET} {text}{prof_col}{RESET} {text}{bucket_col}{RESET} {text}{change_col}{RESET} {muted}{note_col}{RESET}"
+            "{BOLD}{blue}│{RESET} {muted}{detected}{RESET} {gap_ansi}{gap_col}{RESET} {tag_ansi}{tag_col}{RESET} {text}{prof_col}{RESET} {text}{group_col}{RESET} {text}{change_col}{RESET} {purple}{delta_col}{RESET} {muted}{note_col}{RESET}"
         ));
     }
 
@@ -701,16 +682,13 @@ fn format_resets_lines(
     lines
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn render_resets_to_stdout(
     events: &[&ResetEvent],
     total_matching: usize,
     store_has_any: bool,
     global_clusters: &BTreeMap<String, GlobalClusterInfo>,
-    summary: &ResetKpiSummary,
     window: TimeWindow,
     profile_filter: Option<&str>,
-    early_only: bool,
     theme: &str,
 ) {
     for line in format_resets_lines(
@@ -718,611 +696,11 @@ pub fn render_resets_to_stdout(
         total_matching,
         store_has_any,
         global_clusters,
-        summary,
         window,
         profile_filter,
-        early_only,
         theme,
     ) {
         println!("{line}");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::models::{BucketQuota, GroupQuota};
-    use crate::resets::correlate_global_resets;
-
-    fn strip_ansi(s: &str) -> String {
-        let mut out = String::with_capacity(s.len());
-        let mut chars = s.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch == '\x1b' && chars.peek() == Some(&'[') {
-                chars.next();
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        break;
-                    }
-                }
-                continue;
-            }
-            out.push(ch);
-        }
-        out
-    }
-
-    fn make_snapshot(profile_id: &str, ok: bool) -> AccountSnapshot {
-        AccountSnapshot {
-            profile_id: profile_id.to_string(),
-            label: profile_id.to_string(),
-            command_hint: format!("agy-{profile_id}"),
-            mode: "host".to_string(),
-            ok,
-            fetched_at_epoch: 1_760_000_000.0,
-            groups: vec![GroupQuota {
-                name: "Gemini Models".to_string(),
-                buckets: vec![
-                    BucketQuota {
-                        id: "b5".to_string(),
-                        name: "5h".to_string(),
-                        window: "5h".to_string(),
-                        remaining_fraction: 1.0,
-                        reset_time_iso: String::new(),
-                        reset_epoch: Some(1_760_018_000.0),
-                    },
-                    BucketQuota {
-                        id: "bw".to_string(),
-                        name: "weekly".to_string(),
-                        window: "weekly".to_string(),
-                        remaining_fraction: 0.99,
-                        reset_time_iso: String::new(),
-                        reset_epoch: Some(1_760_500_000.0),
-                    },
-                ],
-            }],
-            error: if ok {
-                String::new()
-            } else {
-                "Offline".to_string()
-            },
-            recent_sessions: Vec::new(),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn make_event(
-        id: &str,
-        kind: ResetKind,
-        profile_id: &str,
-        group_name: &str,
-        bucket_id: &str,
-        window: &str,
-        prev_frac: f64,
-        new_frac: f64,
-        prev_reset: Option<f64>,
-        new_reset: Option<f64>,
-        prev_fetched: f64,
-        detected: f64,
-    ) -> ResetEvent {
-        ResetEvent {
-            schema_version: 1,
-            event_id: id.to_string(),
-            kind,
-            profile_id: profile_id.to_string(),
-            label: profile_id.to_string(),
-            group_name: group_name.to_string(),
-            bucket_id: bucket_id.to_string(),
-            window: window.to_string(),
-            prev_fraction: prev_frac,
-            new_fraction: new_frac,
-            prev_reset_epoch: prev_reset,
-            new_reset_epoch: new_reset,
-            prev_fetched_at_epoch: prev_fetched,
-            detected_at_epoch: detected,
-        }
-    }
-
-    #[test]
-    fn snapshot_badges_early_global_and_ignores_shift_or_offline() {
-        let now = 1_760_000_000.0;
-        let pal = AnsiPalette::for_theme("tokyo-night");
-        let snaps = vec![
-            make_snapshot("p1", true),
-            make_snapshot("p2", true),
-            make_snapshot("p3", true),
-            make_snapshot("p4", false),
-        ];
-        let events = vec![
-            // p1 and p2 form a GLOBAL cluster within 30m
-            make_event(
-                "e1",
-                ResetKind::Early,
-                "p1",
-                "Gemini Models",
-                "bw",
-                "weekly",
-                0.2,
-                0.99,
-                Some(now + 200_000.0),
-                Some(now + 600_000.0),
-                now - 3_800.0,
-                now - 3_600.0,
-            ),
-            make_event(
-                "e2",
-                ResetKind::Early,
-                "p2",
-                "Gemini Models",
-                "bw",
-                "weekly",
-                0.3,
-                0.99,
-                Some(now + 200_000.0),
-                Some(now + 600_000.0),
-                now - 3_500.0,
-                now - 3_300.0,
-            ),
-            // p3 has only a Shift and an old (>24h) Early reset on a different bucket
-            make_event(
-                "e3",
-                ResetKind::Shift,
-                "p3",
-                "Gemini Models",
-                "bw",
-                "weekly",
-                0.5,
-                0.5,
-                Some(now + 10_000.0),
-                Some(now + 20_000.0),
-                now - 1_000.0,
-                now - 900.0,
-            ),
-            make_event(
-                "e4",
-                ResetKind::Early,
-                "p3",
-                "Gemini Models",
-                "b5",
-                "5h",
-                0.2,
-                1.0,
-                Some(now + 5_000.0),
-                Some(now + 18_000.0),
-                now - 30.0 * 3600.0,
-                now - 29.0 * 3600.0,
-            ),
-            // p4 is offline so must not show [EARLY]
-            make_event(
-                "e5",
-                ResetKind::Early,
-                "p4",
-                "Gemini Models",
-                "b5",
-                "5h",
-                0.1,
-                1.0,
-                Some(now + 5_000.0),
-                Some(now + 18_000.0),
-                now - 1_000.0,
-                now - 900.0,
-            ),
-        ];
-        let clusters = correlate_global_resets(&events, 3);
-        let lines = format_snapshot_lines(&snaps, false, "tokyo-night", &events, &clusters, now, "12:00:00");
-        let joined = lines.join("\n");
-        let plain = strip_ansi(&joined);
-
-        assert!(plain.contains("[1] p1 [BEST] [GLOBAL]") || plain.contains("[1] p1 [OK] [GLOBAL]"));
-        assert!(!plain.contains("[GLOBAL] [EARLY]"));
-        assert!(joined.contains(&format!("{BOLD}{}[GLOBAL]{RESET}", pal.blue)));
-        assert!(!plain.contains("[3] p3 [OK] [EARLY]"));
-        assert!(!plain.contains("[3] p3 [BEST] [EARLY]"));
-        assert!(plain.contains("[4] p4 [ERR] (cmd: agy-p4)"));
-        // p3's 29h-old Early reset still gets a 48h inline bucket cue (formatted as 1d by format_relative_ago)
-        assert!(plain.contains("Ready (5h) · Reset 1d ago (EARLY)"));
-        // Blue on p1 GLOBAL cue and purple on p3 EARLY cue
-        assert!(joined.contains(&format!("{BOLD}{}· Reset 1h ago (GLOBAL){RESET}", pal.blue)));
-        assert!(joined.contains(&format!("{BOLD}{}· Reset 1d ago (EARLY){RESET}", pal.purple)));
-    }
-
-    #[test]
-    fn newer_shift_does_not_mask_48h_early_bucket_cue() {
-        let now = 1_760_000_000.0;
-        let pal = AnsiPalette::for_theme("tokyo-night");
-        let snaps = vec![make_snapshot("work", true)];
-        let events = vec![
-            make_event(
-                "e-early",
-                ResetKind::Early,
-                "work",
-                "Gemini Models",
-                "b5",
-                "5h",
-                0.2,
-                1.0,
-                Some(now + 10_000.0),
-                Some(now + 18_000.0),
-                now - 7_500.0,
-                now - 7_200.0,
-            ),
-            make_event(
-                "e-shift",
-                ResetKind::Shift,
-                "work",
-                "Gemini Models",
-                "b5",
-                "5h",
-                1.0,
-                1.0,
-                Some(now + 18_000.0),
-                Some(now + 22_000.0),
-                now - 900.0,
-                now - 600.0,
-            ),
-        ];
-        let clusters = BTreeMap::new();
-        let lines = format_snapshot_lines(&snaps, true, "tokyo-night", &events, &clusters, now, "12:00:00");
-        let joined = lines.join("\n");
-        let plain = strip_ansi(&joined);
-
-        assert!(plain.contains("[EARLY]"));
-        assert!(plain.contains("Ready (5h) · Reset 2h ago (EARLY)"));
-        assert!(joined.contains(&format!("{BOLD}{}[EARLY]{RESET}", pal.purple)));
-        assert!(joined.contains(&format!("{BOLD}{}· Reset 2h ago (EARLY){RESET}", pal.purple)));
-    }
-
-    #[test]
-    fn resets_empty_state_and_box_width() {
-        let clusters = BTreeMap::new();
-        let summary = compute_reset_kpis(&[], &clusters);
-        let store_empty = format_resets_lines(
-            &[],
-            0,
-            false,
-            &clusters,
-            &summary,
-            TimeWindow::D30,
-            None,
-            false,
-            "tokyo-night",
-        );
-        let plain_lines: Vec<String> = store_empty.iter().map(|l| strip_ansi(l)).collect();
-        assert_eq!(plain_lines[0].chars().count(), BOX_WIDTH);
-        assert_eq!(plain_lines[plain_lines.len() - 1].chars().count(), BOX_WIDTH);
-        assert!(plain_lines.iter().any(|l| {
-            l.contains("No weekly quota resets recorded yet — baseline seeded.")
-        }));
-        assert!(plain_lines.iter().any(|l| {
-            l.contains("Resets appear here after the next weekly recovery or cycle shift.")
-        }));
-        for line in &plain_lines {
-            assert!(
-                line.chars().count() <= BOX_WIDTH,
-                "empty-state line exceeded {BOX_WIDTH} chars ({}): {line}",
-                line.chars().count()
-            );
-        }
-        assert!(!plain_lines.iter().any(|l| l.contains("Gap >15m")));
-
-        let filtered_empty = format_resets_lines(
-            &[],
-            0,
-            true,
-            &clusters,
-            &summary,
-            TimeWindow::H24,
-            Some("work"),
-            true,
-            "tokyo-night",
-        );
-        let filtered_plain: Vec<String> = filtered_empty.iter().map(|l| strip_ansi(l)).collect();
-        assert!(filtered_plain
-            .iter()
-            .any(|l| l.contains("No resets match current filter — widen -w or drop filters.")));
-        assert!(!filtered_plain.iter().any(|l| l.contains("baseline seeded")));
-    }
-
-    #[test]
-    fn snapshot_weekly_cue_drops_local_and_fits_93_cols() {
-        let now = 1_760_000_000.0;
-        let snaps = vec![AccountSnapshot {
-            profile_id: "p1".to_string(),
-            label: "Work".to_string(),
-            command_hint: "agy-work".to_string(),
-            mode: "host".to_string(),
-            ok: true,
-            fetched_at_epoch: now,
-            groups: vec![GroupQuota {
-                name: "Gemini 4 Argon".to_string(),
-                buckets: vec![BucketQuota {
-                    id: "bw".to_string(),
-                    name: "weekly".to_string(),
-                    window: "weekly".to_string(),
-                    remaining_fraction: 1.0,
-                    reset_time_iso: String::new(),
-                    reset_epoch: Some(now + 6.0 * 86_400.0 + 23.0 * 3600.0 + 59.0 * 60.0 + 30.0),
-                }],
-            }],
-            error: String::new(),
-            recent_sessions: Vec::new(),
-        }];
-        let events = vec![
-            make_event(
-                "g1",
-                ResetKind::Early,
-                "p1",
-                "Gemini 4 Argon",
-                "bw",
-                "weekly",
-                0.1,
-                1.0,
-                Some(now + 200_000.0),
-                Some(now + 600_000.0),
-                now - 23.0 * 3600.0 - 60.0,
-                now - 23.0 * 3600.0,
-            ),
-            make_event(
-                "g2",
-                ResetKind::Early,
-                "p2",
-                "Gemini 4 Argon",
-                "bw",
-                "weekly",
-                0.2,
-                1.0,
-                Some(now + 200_000.0),
-                Some(now + 600_000.0),
-                now - 23.0 * 3600.0 - 30.0,
-                now - 23.0 * 3600.0 + 10.0,
-            ),
-        ];
-        let clusters = correlate_global_resets(&events, 3);
-        let lines =
-            format_snapshot_lines(&snaps, false, "tokyo-night", &events, &clusters, now, "12:00:00");
-        let plain: Vec<String> = lines.iter().map(|l| strip_ansi(l)).collect();
-        let wk_line = plain
-            .iter()
-            .find(|l| l.contains("Gemini 4 Argon") && l.contains("(GLOBAL)"))
-            .expect("weekly cue line");
-        assert!(wk_line.contains("Reset: 6d 23h 59m · Reset 23h ago (GLOBAL)"));
-        assert!(!wk_line.contains(") · Reset"));
-        assert!(
-            wk_line.chars().count() <= BOX_WIDTH,
-            "weekly cue line exceeded {BOX_WIDTH} chars ({}): {wk_line}",
-            wk_line.chars().count()
-        );
-    }
-
-    #[test]
-    fn resets_table_colors_legend_and_truncation() {
-        let now = 1_760_000_000.0;
-        let pal = AnsiPalette::for_theme("tokyo-night");
-        let e_g1 = make_event(
-            "g1",
-            ResetKind::Early,
-            "very-long-profile-name",
-            "Gemini 4 Argon",
-            "bw",
-            "weekly",
-            0.18,
-            0.99,
-            Some(now + 3.0 * 86_400.0 + 4.0 * 3600.0),
-            Some(now + 7.0 * 86_400.0),
-            now - 300.0,
-            now,
-        );
-        let e_g2 = make_event(
-            "g2",
-            ResetKind::Early,
-            "p2",
-            "Gemini 4 Argon",
-            "bw",
-            "weekly",
-            0.22,
-            0.99,
-            Some(now + 2.0 * 86_400.0),
-            Some(now + 7.0 * 86_400.0),
-            now - 120.0,
-            now + 60.0,
-        );
-        let e_early = make_event(
-            "e1",
-            ResetKind::Early,
-            "p3",
-            "Claude & GPT",
-            "bw",
-            "weekly",
-            0.10,
-            1.0,
-            Some(now - 10_000.0 + 86_400.0),
-            Some(now + 600_000.0),
-            now - 30_000.0, // >15m gap (5h+)
-            now - 10_000.0,
-        );
-        let e_sched_wk = make_event(
-            "sw",
-            ResetKind::Scheduled,
-            "p1",
-            "Gemini Models",
-            "bw",
-            "weekly",
-            0.12,
-            1.0,
-            Some(now - 20_000.0),
-            Some(now + 600_000.0),
-            now - 20_100.0,
-            now - 19_900.0,
-        );
-        let e_sched_5h = make_event(
-            "s5",
-            ResetKind::Scheduled,
-            "p1",
-            "Gemini Models",
-            "b5",
-            "5h",
-            0.40,
-            1.0,
-            Some(now - 30_000.0),
-            Some(now + 18_000.0),
-            now - 30_100.0,
-            now - 29_900.0,
-        );
-        let e_shift = make_event(
-            "sh",
-            ResetKind::Shift,
-            "p1",
-            "Gemini Models",
-            "bw",
-            "weekly",
-            0.50,
-            0.50,
-            Some(now + 100_000.0),
-            Some(now + 100_000.0 + 4.0 * 86_400.0 + 2.0 * 3600.0),
-            now - 40_100.0,
-            now - 40_000.0,
-        );
-
-        let all = vec![e_g1.clone(), e_g2.clone(), e_early.clone(), e_sched_wk.clone(), e_sched_5h.clone(), e_shift.clone()];
-        let clusters = correlate_global_resets(&all, 3);
-        let refs_all: Vec<&ResetEvent> = all.iter().collect();
-        let summary = compute_reset_kpis(&refs_all, &clusters);
-        assert_eq!(summary.total, 6);
-        assert_eq!(summary.early, 3);
-        assert_eq!(summary.scheduled, 2);
-        assert_eq!(summary.shift, 1);
-        assert_eq!(summary.global_clusters, 1);
-
-        // Short-gap subset must NOT display legend
-        let short_refs = vec![&e_g1, &e_g2, &e_sched_wk, &e_sched_5h, &e_shift];
-        let short_lines = format_resets_lines(
-            &short_refs,
-            6,
-            true,
-            &clusters,
-            &summary,
-            TimeWindow::D7,
-            Some("extremely-long-profile-identifier-for-header-width-test"),
-            false,
-            "tokyo-night",
-        );
-        let short_plain: Vec<String> = short_lines.iter().map(|l| strip_ansi(l)).collect();
-        assert_eq!(short_plain[0].chars().count(), BOX_WIDTH);
-        assert!(!short_plain.iter().any(|l| l.contains("Gap >15m")));
-        assert!(short_plain.iter().any(|l| l.contains("Showing 5 of 6 matching events")));
-
-        // Full set includes >15m gap, so amber + legend must appear; all rows strictly <= 93 cols
-        let full_lines = format_resets_lines(
-            &refs_all,
-            6,
-            true,
-            &clusters,
-            &summary,
-            TimeWindow::D30,
-            None,
-            false,
-            "tokyo-night",
-        );
-        let full_joined = full_lines.join("\n");
-        let full_plain = strip_ansi(&full_joined);
-        for line in full_lines.iter().map(|l| strip_ansi(l)) {
-            assert!(
-                line.chars().count() <= BOX_WIDTH,
-                "row exceeded {BOX_WIDTH} chars ({}): {line}",
-                line.chars().count()
-            );
-        }
-        assert!(full_plain.contains("GLOBAL 2/3"));
-        assert!(full_plain.contains("EARLY"));
-        assert!(full_plain.contains("SCHED (wk)"));
-        assert!(full_plain.contains("SCHED (5h)"));
-        assert!(full_plain.contains("SHIFT"));
-        assert!(full_plain.contains("3d04h early · ~99%"));
-        assert!(full_plain.contains("+4d02h shift"));
-        assert!(full_plain.contains("very-l…"));
-        assert!(full_plain.contains("Gap >15m = offline/sleep window"));
-        assert!(full_joined.contains(&format!("{BOLD}{}GLOBAL 2/3", pal.blue)));
-        assert!(full_joined.contains(&format!("{BOLD}{}EARLY", pal.purple)));
-        assert!(full_joined.contains(&format!("{}SCHED (wk)", pal.green)));
-        assert!(full_joined.contains(&format!("{}SCHED (5h)", pal.muted)));
-        assert!(full_joined.contains(&format!("{}SHIFT", pal.muted)));
-        assert!(full_joined.contains(&format!("{}5h33m", pal.amber)));
-        // Non-primed 100% early reset should not claim auto-prime pct
-        assert!(!full_plain.contains("~100%"));
-
-        // Verify GLOBAL 10/10 + 100%->100% + long note still fits strictly inside 93 cols
-        let worst_ev = make_event(
-            "w10",
-            ResetKind::Early,
-            "long-profile-name",
-            "Gemini 4 Argon",
-            "bw",
-            "weekly",
-            1.0,
-            1.0,
-            Some(now + 12.0 * 86_400.0 + 4.0 * 3600.0),
-            Some(now + 20.0 * 86_400.0),
-            now - 10.0 * 86_400.0 - 12.0 * 3600.0,
-            now,
-        );
-        let mut worst_clusters = BTreeMap::new();
-        worst_clusters.insert(
-            "w10".to_string(),
-            GlobalClusterInfo {
-                distinct_profiles: 10,
-                total_profiles: 10,
-            },
-        );
-        let worst_refs = vec![&worst_ev];
-        let worst_summary = compute_reset_kpis(&worst_refs, &worst_clusters);
-        let worst_lines = format_resets_lines(
-            &worst_refs,
-            1,
-            true,
-            &worst_clusters,
-            &worst_summary,
-            TimeWindow::D30,
-            None,
-            false,
-            "tokyo-night",
-        );
-        let worst_plain: Vec<String> = worst_lines.iter().map(|l| strip_ansi(l)).collect();
-        assert!(worst_plain.iter().any(|l| l.contains("GLOBAL 10/10")));
-        assert!(worst_plain.iter().any(|l| l.contains("100%→100%")));
-        for line in &worst_plain {
-            assert!(
-                line.chars().count() <= BOX_WIDTH,
-                "worst-case row exceeded {BOX_WIDTH} chars ({}): {line}",
-                line.chars().count()
-            );
-        }
-    }
-
-    #[test]
-    fn compute_reset_kpis_counts_separate_global_waves() {
-        let now = 1_760_000_000.0;
-        let events = vec![
-            // Wave 1
-            make_event("w1a", ResetKind::Early, "p1", "Gemini Models", "bw", "weekly", 0.2, 1.0, Some(now + 90_000.0), None, now - 60.0, now),
-            make_event("w1b", ResetKind::Early, "p2", "Gemini Models", "bw", "weekly", 0.2, 1.0, Some(now + 90_000.0), None, now - 60.0, now + 120.0),
-            // Wave 2 (3 hours later)
-            make_event("w2a", ResetKind::Early, "p1", "Gemini Models", "bw", "weekly", 0.2, 1.0, Some(now + 90_000.0), None, now + 10_700.0, now + 10_800.0),
-            make_event("w2b", ResetKind::Early, "p2", "Gemini Models", "bw", "weekly", 0.2, 1.0, Some(now + 90_000.0), None, now + 10_700.0, now + 10_900.0),
-        ];
-        let clusters = correlate_global_resets(&events, 3);
-        let refs: Vec<&ResetEvent> = events.iter().collect();
-        let summary = compute_reset_kpis(&refs, &clusters);
-        assert_eq!(summary.global_clusters, 2);
-    }
-
-    #[test]
-    fn utf8_truncation_is_char_safe() {
-        assert_eq!(truncate_chars("18%→99% · ok", 7), "18%→99…");
-        assert_eq!(fit_col("ab→cd", 8).chars().count(), 8);
-        assert_eq!(fit_col("ab→cdefgh", 5).chars().count(), 5);
-        assert_eq!(format_short_bucket("Gemini 4 Argon", "weekly"), "Gemini 4 Arg (wk)");
-        assert_eq!(format_short_bucket("Claude & GPT", "weekly"), "Claude & GPT (wk)");
-        assert_eq!(format_short_bucket("Gemini Models", "5h"), "Gemini (5h)");
     }
 }
 
@@ -1363,4 +741,207 @@ pub fn print_profiles_table(config: &AppConfig, profiles: &[ProfileSpec]) {
         "{DIM}{muted}Poll interval: {}s | Filter: {} | Theme: {}{RESET}",
         config.poll_interval, config.filter_mode, config.theme
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::GroupQuota;
+    use crate::resets::{correlate_global_resets, RESET_EVENTS_SCHEMA_VERSION};
+
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut chars = s.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    fn make_snapshot(profile_id: &str, ok: bool, now: f64) -> AccountSnapshot {
+        AccountSnapshot {
+            profile_id: profile_id.to_string(),
+            label: profile_id.to_string(),
+            command_hint: format!("agy-{profile_id}"),
+            mode: "host".to_string(),
+            ok,
+            fetched_at_epoch: now,
+            groups: vec![GroupQuota {
+                name: "Gemini Models".to_string(),
+                buckets: vec![
+                    BucketQuota {
+                        id: "b5".to_string(),
+                        name: "5h".to_string(),
+                        window: "5h".to_string(),
+                        remaining_fraction: 1.0,
+                        reset_time_iso: String::new(),
+                        reset_epoch: Some(now + 18_000.0),
+                    },
+                    BucketQuota {
+                        id: "bw".to_string(),
+                        name: "weekly".to_string(),
+                        window: "weekly".to_string(),
+                        remaining_fraction: 0.99,
+                        reset_time_iso: String::new(),
+                        reset_epoch: Some(now + 6.0 * 86_400.0 + 23.0 * 3600.0 + 59.0 * 60.0 + 30.0),
+                    },
+                ],
+            }],
+            error: if ok {
+                String::new()
+            } else {
+                "Offline".to_string()
+            },
+            recent_sessions: Vec::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_event(
+        id: &str,
+        profile_id: &str,
+        group_name: &str,
+        bucket_id: &str,
+        prev_frac: f64,
+        new_frac: f64,
+        prev_reset: Option<f64>,
+        new_reset: Option<f64>,
+        prev_fetched: f64,
+        detected: f64,
+    ) -> ResetEvent {
+        ResetEvent {
+            schema_version: RESET_EVENTS_SCHEMA_VERSION,
+            event_id: id.to_string(),
+            profile_id: profile_id.to_string(),
+            label: profile_id.to_string(),
+            group_name: group_name.to_string(),
+            bucket_id: bucket_id.to_string(),
+            prev_fraction: prev_frac,
+            new_fraction: new_frac,
+            prev_reset_epoch: prev_reset,
+            new_reset_epoch: new_reset,
+            prev_fetched_at_epoch: prev_fetched,
+            detected_at_epoch: detected,
+        }
+    }
+
+    #[test]
+    fn snapshot_without_events_has_no_early_strip() {
+        let now = 1_760_000_000.0;
+        let snaps = vec![make_snapshot("p1", true, now)];
+        let lines = format_snapshot_lines(&snaps, false, "tokyo-night", &[], &BTreeMap::new(), now, "12:00:00");
+        let plain = strip_ansi(&lines.join("\n"));
+        assert!(!plain.contains("EARLY RESETS"));
+        assert!(!plain.contains("[EARLY]"));
+        assert!(!plain.contains("[GLOBAL]"));
+    }
+
+    #[test]
+    fn snapshot_badges_48h_inline_cue_and_7d_strip_cap() {
+        let now = 1_760_000_000.0;
+        let pal = AnsiPalette::for_theme("tokyo-night");
+        let snaps = vec![
+            make_snapshot("p1", true, now),
+            make_snapshot("p2", true, now),
+            make_snapshot("p3", true, now),
+            make_snapshot("p4", false, now),
+        ];
+        let events = vec![
+            // p1 & p2 GLOBAL 30h ago (within 48h!)
+            make_event("e1", "p1", "Gemini Models", "bw", 0.20, 1.0, Some(now + 200_000.0), Some(now + 600_000.0), now - 30.0 * 3600.0 - 1800.0, now - 30.0 * 3600.0),
+            make_event("e2", "p2", "Gemini Models", "bw", 0.30, 1.0, Some(now + 200_000.0), Some(now + 600_000.0), now - 30.0 * 3600.0 - 300.0, now - 30.0 * 3600.0 + 120.0),
+            // p3 solo 50h ago (outside 48h badge/cue, inside 7d strip)
+            make_event("e3", "p3", "Gemini Models", "bw", 0.87, 1.0, Some(now + 200_000.0), Some(now + 200_000.0), now - 50.0 * 3600.0 - 120.0, now - 50.0 * 3600.0),
+            // p4 offline + old event (inside 7d strip, no card badge)
+            make_event("e4", "p4", "Claude & GPT", "bw", 0.50, 0.70, Some(now + 200_000.0), Some(now + 200_000.0), now - 60.0 * 3600.0 - 120.0, now - 60.0 * 3600.0),
+        ];
+        let clusters = correlate_global_resets(&events, 3);
+        let lines = format_snapshot_lines(&snaps, false, "tokyo-night", &events, &clusters, now, "12:00:00");
+        let joined = lines.join("\n");
+        let plain: Vec<String> = lines.iter().map(|l| strip_ansi(l)).collect();
+        let all_plain = plain.join("\n");
+
+        assert!(all_plain.contains("[GLOBAL]") && !all_plain.contains("[GLOBAL] [EARLY]"));
+        assert!(!all_plain.contains("[3] p3 [OK] [EARLY]"));
+        assert!(!all_plain.contains("[4] p4 [ERR] [EARLY]"));
+        assert!(all_plain.contains("· Global 1d ago"));
+        assert!(!all_plain.contains(") · Global"));
+        assert!(joined.contains(&format!("{BOLD}{}· Global 1d ago{RESET}", pal.blue)));
+        assert!(all_plain.contains("EARLY RESETS (7d: 3 bonus · 3/4 events)"));
+        for line in &plain {
+            if line.starts_with("│ BEST ACCOUNT") {
+                continue;
+            }
+            assert!(line.chars().count() <= BOX_WIDTH, "line > {BOX_WIDTH} chars: {line}");
+        }
+    }
+
+    #[test]
+    fn resets_table_empty_populated_and_93_col_fit() {
+        let clusters = BTreeMap::new();
+        let empty = format_resets_lines(&[], 0, false, &clusters, TimeWindow::D30, None, "tokyo-night");
+        let empty_plain: Vec<String> = empty.iter().map(|l| strip_ansi(l)).collect();
+        assert_eq!(empty_plain[0].chars().count(), BOX_WIDTH);
+        assert!(empty_plain.iter().any(|l| l.contains("No early weekly resets recorded yet — tracking weekly baselines.")));
+        assert!(!empty_plain.iter().any(|l| l.contains("Scheduled") || l.contains("Shift")));
+
+        let filt_empty = format_resets_lines(&[], 0, true, &clusters, TimeWindow::H24, Some("p1"), "tokyo-night");
+        assert!(filt_empty.iter().any(|l| strip_ansi(l).contains("No early resets match current filter")));
+
+        let now = 1_760_000_000.0;
+        let worst = make_event(
+            "w10",
+            "long-profile-name",
+            "Gemini 4 Argon",
+            "bw",
+            0.0,
+            1.0,
+            Some(now + 12.0 * 86_400.0 + 4.0 * 3600.0),
+            Some(now + 20.0 * 86_400.0),
+            now - 10.0 * 86_400.0 - 12.0 * 3600.0,
+            now,
+        );
+        let solo = make_event(
+            "s1",
+            "p2",
+            "Gemini Models",
+            "bw",
+            0.87,
+            1.0,
+            Some(now + 86_400.0),
+            Some(now + 86_400.0),
+            now - 180.0,
+            now - 60.0,
+        );
+        let mut cmap = BTreeMap::new();
+        cmap.insert(
+            "w10".to_string(),
+            GlobalClusterInfo {
+                distinct_profiles: 10,
+                total_profiles: 10,
+            },
+        );
+        let refs = vec![&worst, &solo];
+        let lines = format_resets_lines(&refs, 2, true, &cmap, TimeWindow::D30, None, "tokyo-night");
+        let plain: Vec<String> = lines.iter().map(|l| strip_ansi(l)).collect();
+        let all_plain = plain.join("\n");
+        assert!(all_plain.contains("GLOBAL 10/10"));
+        assert!(all_plain.contains("EARLY"));
+        assert!(all_plain.contains("0%→100%"));
+        assert!(all_plain.contains("+100%"));
+        assert!(all_plain.contains("Bonus:") && all_plain.contains("1x"));
+        assert!(all_plain.contains("Gap >15m = offline/sleep window"));
+        for line in &plain {
+            assert!(line.chars().count() <= BOX_WIDTH, "row > {BOX_WIDTH} chars ({}): {line}", line.chars().count());
+        }
+    }
 }
