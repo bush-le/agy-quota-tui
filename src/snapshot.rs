@@ -6,11 +6,14 @@ use chrono::{DateTime, Local, Utc};
 
 use crate::analytics::TimeWindow;
 use crate::collector::compute_recommendations;
-use crate::models::{now_epoch_secs, safe_epoch, safe_fraction, AccountSnapshot, BucketQuota, ProfileSpec};
+use crate::models::{
+    format_delta_pct, format_local_epoch, format_strip_when, now_epoch_secs, pad_right, safe_epoch,
+    safe_fraction, truncate_chars, AccountSnapshot, BucketQuota, ProfileSpec,
+};
 use crate::profiles::AppConfig;
 use crate::resets::{
-    count_bonus_waves, count_global_clusters, format_detection_window, format_relative_ago,
-    has_recent_early_reset, latest_bucket_reset, GlobalClusterInfo, ResetEvent,
+    count_bonus_waves, count_global_clusters, format_relative_ago, has_recent_early_reset,
+    latest_bucket_reset, GlobalClusterInfo, ResetEvent,
 };
 use crate::security::anonymize_home_path;
 
@@ -89,6 +92,7 @@ fn render_bar(frac: f64, width: usize, pal: &AnsiPalette) -> String {
 fn format_bucket_reset_ansi(
     bucket: &BucketQuota,
     now_epoch: f64,
+    now_local: DateTime<Local>,
     pal: &AnsiPalette,
     show_local: bool,
 ) -> String {
@@ -102,46 +106,11 @@ fn format_bucket_reset_ansi(
     if !show_local {
         return format!("{cyan}Reset: {cd}{RESET}");
     }
-    let local = bucket.format_local_reset();
+    let local = format_local_epoch(bucket.reset_epoch, now_local);
     if local.is_empty() {
         format!("{cyan}Reset: {cd}{RESET}")
     } else {
         format!("{cyan}Reset: {cd}{RESET} {DIM}{muted}({local}){RESET}")
-    }
-}
-
-fn pad_right(s: &str, width: usize) -> String {
-    let count = s.chars().count();
-    if count >= width {
-        s.chars().take(width).collect()
-    } else {
-        format!("{s}{}", " ".repeat(width - count))
-    }
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_string()
-    } else if max_chars == 1 {
-        "…".to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars - 1).collect();
-        out.push('…');
-        out
-    }
-}
-
-fn fit_col(s: &str, width: usize) -> String {
-    let truncated = truncate_chars(s, width);
-    let count = truncated.chars().count();
-    if count >= width {
-        truncated
-    } else {
-        format!("{truncated}{}", " ".repeat(width - count))
     }
 }
 
@@ -225,28 +194,6 @@ fn format_detected_local(epoch: f64) -> String {
         .to_string()
 }
 
-fn format_strip_when(ev: &ResetEvent, now_epoch: f64) -> String {
-    let gap = (ev.detected_at_epoch - ev.prev_fetched_at_epoch).abs();
-    if gap > GAP_WARN_SECS {
-        return format_detection_window(ev.prev_fetched_at_epoch, ev.detected_at_epoch);
-    }
-    let Some(ep) = safe_epoch(Some(ev.detected_at_epoch)).filter(|&t| t > 0.0) else {
-        return "—".to_string();
-    };
-    let Some(dt_utc) = DateTime::<Utc>::from_timestamp(ep.trunc() as i64, 0) else {
-        return "—".to_string();
-    };
-    let det_local = dt_utc.with_timezone(&Local);
-    let same_day = safe_epoch(Some(now_epoch))
-        .and_then(|n| DateTime::<Utc>::from_timestamp(n.trunc() as i64, 0))
-        .is_some_and(|n_utc| n_utc.with_timezone(&Local).date_naive() == det_local.date_naive());
-    if same_day {
-        det_local.format("%H:%M").to_string()
-    } else {
-        det_local.format("%d/%m %H:%M").to_string()
-    }
-}
-
 fn format_gap_duration(prev_epoch: f64, detected_epoch: f64) -> (String, bool) {
     let gap = (detected_epoch - prev_epoch).max(0.0);
     (format_compact_span(gap), gap > GAP_WARN_SECS)
@@ -283,17 +230,6 @@ fn format_tag_label(
     }
 }
 
-fn format_delta_pct(ev: &ResetEvent) -> String {
-    let prev_pct = (safe_fraction(ev.prev_fraction) * 100.0).round() as i32;
-    let new_pct = (safe_fraction(ev.new_fraction) * 100.0).round() as i32;
-    let delta = new_pct - prev_pct;
-    if delta >= 0 {
-        format!("+{delta}%")
-    } else {
-        format!("{delta}%")
-    }
-}
-
 fn format_early_note(ev: &ResetEvent) -> String {
     match ev.prev_reset_epoch {
         Some(prev_rep) if prev_rep > ev.detected_at_epoch => {
@@ -325,6 +261,10 @@ fn format_snapshot_lines(
     now_str: &str,
 ) -> Vec<String> {
     let pal = AnsiPalette::for_theme(theme);
+    let now_local = safe_epoch(Some(now_epoch))
+        .and_then(|n| DateTime::<Utc>::from_timestamp(n.trunc() as i64, 0))
+        .map(|u| u.with_timezone(&Local))
+        .unwrap_or_else(Local::now);
     let recs = compute_recommendations(snapshots);
     let top_ids: BTreeSet<&str> = recs.iter().map(|r| r.profile_id.as_str()).collect();
 
@@ -420,7 +360,7 @@ fn format_snapshot_lines(
                 let bar = render_bar(b.remaining_fraction, 10, &pal);
                 let pct_col = color_for_fraction(b.remaining_fraction, &pal);
                 let pct = b.remaining_pct();
-                let rst = format_bucket_reset_ansi(b, now_epoch, &pal, true);
+                let rst = format_bucket_reset_ansi(b, now_epoch, now_local, &pal, true);
                 lines.push(format!(
                     "{border_col}│{RESET}   {text}{label_col}{RESET} {bar} {BOLD}{pct_col}{pct:3}%{RESET}  {rst}"
                 ));
@@ -457,7 +397,7 @@ fn format_snapshot_lines(
                         now_epoch,
                         &pal,
                     );
-                    let rst = format_bucket_reset_ansi(b, now_epoch, &pal, cue.is_empty());
+                    let rst = format_bucket_reset_ansi(b, now_epoch, now_local, &pal, cue.is_empty());
                     lines.push(format!(
                         "{border_col}│{RESET}   {text}{label_col}{RESET} {bar} {BOLD}{pct_col}{pct:3}%{RESET}  {rst}{cue}"
                     ));
@@ -513,27 +453,21 @@ fn format_snapshot_lines(
             let prev_pct = (safe_fraction(ev.prev_fraction) * 100.0).round() as u8;
             let new_pct = (safe_fraction(ev.new_fraction) * 100.0).round() as u8;
             let pct_part = format!("{prev_pct}%→{new_pct}%");
-            let delta_part = format!("({})", format_delta_pct(ev));
-            let when_part = format_strip_when(ev, now_epoch);
+            let delta_part = format!("({})", format_delta_pct(ev.prev_fraction, ev.new_fraction));
+            let when_part = format_strip_when(ev.prev_fetched_at_epoch, ev.detected_at_epoch, now_local);
             let prof_grp = format!(
                 "{} · {}",
                 truncate_chars(&ev.profile_id, 10),
                 format_short_group(&ev.group_name, 12)
             );
+            let ago_col = pad_right(&ago, 7);
             let body_plain = format!(
-                "{}  {}  {}  {} {}  {}",
-                fit_col(&ago, 7),
-                tag_raw,
-                prof_grp,
-                pct_part,
-                delta_part,
-                when_part
+                "{ago_col}  {tag_raw}  {prof_grp}  {pct_part} {delta_part}  {when_part}"
             );
             let max_body = BOX_WIDTH.saturating_sub(4); // "│  " + body + end margin
             if body_plain.chars().count() <= max_body {
                 lines.push(format!(
-                    "{BOLD}{strip_col}│{RESET}  {muted}{}{RESET}  {tag_ansi}{tag_raw}{RESET}  {text}{prof_grp}{RESET}  {text}{pct_part} {delta_part}{RESET}  {muted}{when_part}{RESET}",
-                    fit_col(&ago, 7)
+                    "{BOLD}{strip_col}│{RESET}  {muted}{ago_col}{RESET}  {tag_ansi}{tag_raw}{RESET}  {text}{prof_grp}{RESET}  {text}{pct_part} {delta_part}{RESET}  {muted}{when_part}{RESET}"
                 ));
             } else {
                 lines.push(format!(
@@ -546,11 +480,6 @@ fn format_snapshot_lines(
     }
 
     lines
-}
-
-pub fn render_snapshot_to_stdout(snapshots: &[AccountSnapshot], only_5h: bool, theme: &str) {
-    let empty_clusters = BTreeMap::new();
-    render_snapshot_with_resets_to_stdout(snapshots, only_5h, theme, &[], &empty_clusters);
 }
 
 pub fn render_snapshot_with_resets_to_stdout(
@@ -647,17 +576,17 @@ fn format_resets_lines(
         if is_long {
             has_long_gap = true;
         }
-        let gap_col = fit_col(&gap_raw, 6);
+        let gap_col = pad_right(&gap_raw, 6);
         let gap_ansi = if is_long { amber } else { muted };
         let (tag_raw, tag_ansi) =
             format_tag_label(global_clusters.get(&ev.event_id).copied(), &pal);
-        let tag_col = fit_col(&tag_raw, 12);
-        let prof_col = fit_col(&ev.profile_id, 7);
-        let group_col = fit_col(&format_short_group(&ev.group_name, 14), 14);
+        let tag_col = pad_right(&tag_raw, 12);
+        let prof_col = pad_right(&ev.profile_id, 7);
+        let group_col = pad_right(&format_short_group(&ev.group_name, 14), 14);
         let prev_pct = (safe_fraction(ev.prev_fraction) * 100.0).round() as u8;
         let new_pct = (safe_fraction(ev.new_fraction) * 100.0).round() as u8;
-        let change_col = fit_col(&format!("{prev_pct}%→{new_pct}%"), 9);
-        let delta_col = fit_col(&format_delta_pct(ev), 5);
+        let change_col = pad_right(&format!("{prev_pct}%→{new_pct}%"), 9);
+        let delta_col = pad_right(&format_delta_pct(ev.prev_fraction, ev.new_fraction), 5);
         let note_col = truncate_chars(&format_early_note(ev), 20);
 
         lines.push(format!(

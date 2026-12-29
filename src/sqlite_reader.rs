@@ -177,12 +177,30 @@ fn decode_record_columns(
     Some(out)
 }
 
+struct ScanScratch {
+    free_pages: Vec<Vec<u8>>,
+    ovf_page: Vec<u8>,
+    payload: Vec<u8>,
+}
+
+impl ScanScratch {
+    fn new() -> Self {
+        Self {
+            free_pages: Vec::new(),
+            ovf_page: Vec::new(),
+            payload: Vec::new(),
+        }
+    }
+}
+
 pub struct SqliteReader {
     db_file: File,
     db_len: u64,
+    wal_file: Option<File>,
+    wal_len: u64,
     page_size: usize,
     usable_size: usize,
-    committed_wal_pages: BTreeMap<u32, Vec<u8>>,
+    committed_wal_offsets: BTreeMap<u32, u64>,
 }
 
 impl SqliteReader {
@@ -212,7 +230,8 @@ impl SqliteReader {
             return None;
         }
 
-        let mut committed_wal_pages: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        let mut committed_wal_offsets: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut saved_wal: Option<(File, u64)> = None;
         if let Some((wal_file, wal_len)) = wal {
             if wal_len >= 32 {
                 let mut whdr = [0u8; 32];
@@ -231,7 +250,7 @@ impl SqliteReader {
                         let frame_size = 24usize.saturating_add(page_size) as u64;
                         let mut offset = 32u64;
                         let mut frames_read = 0usize;
-                        let mut pending_pages: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+                        let mut pending_offsets: Vec<(u32, u64)> = Vec::new();
 
                         while frames_read < DEFAULT_MAX_WAL_FRAMES
                             && offset
@@ -252,110 +271,194 @@ impl SqliteReader {
                                 break;
                             }
 
-                            let mut page_buf = vec![0u8; page_size];
-                            if wal_file.read_exact_at(&mut page_buf, offset + 24).is_err() {
+                            let Some(payload_off) = offset.checked_add(24) else {
                                 break;
-                            }
-                            pending_pages.insert(pgno, page_buf);
+                            };
+                            pending_offsets.push((pgno, payload_off));
 
                             if commit_db_size > 0 {
-                                for (k, v) in std::mem::take(&mut pending_pages) {
-                                    committed_wal_pages.insert(k, v);
+                                for (k, off) in pending_offsets.drain(..) {
+                                    committed_wal_offsets.insert(k, off);
                                 }
                             }
 
-                            offset += frame_size;
+                            match offset.checked_add(frame_size) {
+                                Some(next) => offset = next,
+                                None => break,
+                            }
+                        }
+
+                        if !committed_wal_offsets.is_empty() {
+                            saved_wal = Some((wal_file, wal_len));
                         }
                     }
                 }
             }
         }
 
+        let (wal_file, wal_len) = match saved_wal {
+            Some((f, l)) => (Some(f), l),
+            None => (None, 0),
+        };
+
         Some(Self {
             db_file,
             db_len,
+            wal_file,
+            wal_len,
             page_size,
             usable_size,
-            committed_wal_pages,
+            committed_wal_offsets,
         })
     }
 
-    fn read_page(&self, pgno: u32) -> Option<Vec<u8>> {
+    fn read_page_into(&self, pgno: u32, buf: &mut Vec<u8>) -> bool {
         if pgno == 0 {
-            return None;
+            return false;
         }
-        if let Some(p) = self.committed_wal_pages.get(&pgno) {
-            return Some(p.clone());
+        if let (Some(wal_file), Some(&payload_off)) =
+            (&self.wal_file, self.committed_wal_offsets.get(&pgno))
+        {
+            if payload_off
+                .checked_add(self.page_size as u64)
+                .is_some_and(|end| end <= self.wal_len)
+            {
+                buf.resize(self.page_size, 0);
+                return wal_file.read_exact_at(buf, payload_off).is_ok();
+            }
+            return false;
         }
-        let byte_off = u64::from(pgno - 1).checked_mul(self.page_size as u64)?;
-        let end_off = byte_off.checked_add(self.page_size as u64)?;
+        let Some(byte_off) = u64::from(pgno - 1).checked_mul(self.page_size as u64) else {
+            return false;
+        };
+        let Some(end_off) = byte_off.checked_add(self.page_size as u64) else {
+            return false;
+        };
         if end_off > self.db_len {
-            return None;
+            return false;
         }
-        let mut buf = vec![0u8; self.page_size];
-        self.db_file.read_exact_at(&mut buf, byte_off).ok()?;
-        Some(buf)
+        buf.resize(self.page_size, 0);
+        self.db_file.read_exact_at(buf, byte_off).is_ok()
     }
 
-    fn extract_leaf_cell_payload(
+    fn extract_leaf_cell_payload_into(
         &self,
         page: &[u8],
         cell_offset: usize,
         max_payload: usize,
-    ) -> Option<Vec<u8>> {
+        out: &mut Vec<u8>,
+        ovf_buf: &mut Vec<u8>,
+    ) -> bool {
+        out.clear();
         if self.usable_size < 480 || self.usable_size > page.len() {
-            return None;
+            return false;
         }
-        let (payload_len_u64, vlen1) = read_sqlite_varint(page, cell_offset)?;
-        let pos_after_p = cell_offset.checked_add(vlen1)?;
-        let (_rowid, vlen2) = read_sqlite_varint(page, pos_after_p)?;
-        let data_start = pos_after_p.checked_add(vlen2)?;
-        let p = usize::try_from(payload_len_u64).ok()?;
+        let Some((payload_len_u64, vlen1)) = read_sqlite_varint(page, cell_offset) else {
+            return false;
+        };
+        let Some(pos_after_p) = cell_offset.checked_add(vlen1) else {
+            return false;
+        };
+        let Some((_rowid, vlen2)) = read_sqlite_varint(page, pos_after_p) else {
+            return false;
+        };
+        let Some(data_start) = pos_after_p.checked_add(vlen2) else {
+            return false;
+        };
+        let Ok(p) = usize::try_from(payload_len_u64) else {
+            return false;
+        };
         if p == 0 || p > 1_048_576 {
-            return None;
+            return false;
         }
 
-        let x = self.usable_size.checked_sub(35)?;
-        let m = (self.usable_size.checked_sub(12)? * 32 / 255).checked_sub(23)?;
+        let Some(x) = self.usable_size.checked_sub(35) else {
+            return false;
+        };
+        let Some(m_base) = self.usable_size.checked_sub(12) else {
+            return false;
+        };
+        let Some(m) = (m_base * 32 / 255).checked_sub(23) else {
+            return false;
+        };
 
         if p <= x {
-            let data_end = data_start.checked_add(p)?;
+            let Some(data_end) = data_start.checked_add(p) else {
+                return false;
+            };
             if data_end > self.usable_size {
-                return None;
+                return false;
             }
             let take = p.min(max_payload);
-            return Some(page.get(data_start..data_start.checked_add(take)?)?.to_vec());
+            let Some(slice_end) = data_start.checked_add(take) else {
+                return false;
+            };
+            let Some(slice) = page.get(data_start..slice_end) else {
+                return false;
+            };
+            out.extend_from_slice(slice);
+            return true;
         }
 
-        let u_minus_4 = self.usable_size.checked_sub(4)?;
+        let Some(u_minus_4) = self.usable_size.checked_sub(4) else {
+            return false;
+        };
         if u_minus_4 == 0 {
-            return None;
+            return false;
         }
-        let k = m.checked_add(p.checked_sub(m)? % u_minus_4)?;
+        let Some(p_minus_m) = p.checked_sub(m) else {
+            return false;
+        };
+        let Some(k) = m.checked_add(p_minus_m % u_minus_4) else {
+            return false;
+        };
         let local_len = if k <= x { k } else { m };
-        let local_end = data_start.checked_add(local_len)?;
-        if local_end.checked_add(4)? > self.usable_size {
-            return None;
+        let Some(local_end) = data_start.checked_add(local_len) else {
+            return false;
+        };
+        let Some(local_tail_end) = local_end.checked_add(4) else {
+            return false;
+        };
+        if local_tail_end > self.usable_size {
+            return false;
         }
 
         let cap = p.min(max_payload);
-        let mut out = Vec::with_capacity(cap);
+        out.reserve(cap);
         let take_local = local_len.min(cap);
-        out.extend_from_slice(page.get(data_start..data_start.checked_add(take_local)?)?);
+        let Some(local_slice_end) = data_start.checked_add(take_local) else {
+            return false;
+        };
+        let Some(local_slice) = page.get(data_start..local_slice_end) else {
+            return false;
+        };
+        out.extend_from_slice(local_slice);
 
-        let mut next_pgno = read_be_u32(page, local_end)?;
+        let Some(mut next_pgno) = read_be_u32(page, local_end) else {
+            return false;
+        };
         let mut ovf_steps = 0usize;
         while next_pgno != 0 && out.len() < cap && ovf_steps < DEFAULT_MAX_OVERFLOW_PAGES {
             ovf_steps += 1;
-            let ovf_page = self.read_page(next_pgno)?;
-            next_pgno = read_be_u32(&ovf_page, 0)?;
-            let avail = ovf_page.get(4..self.usable_size)?;
+            if !self.read_page_into(next_pgno, ovf_buf) {
+                return false;
+            }
+            let Some(next) = read_be_u32(ovf_buf, 0) else {
+                return false;
+            };
+            next_pgno = next;
+            let Some(avail) = ovf_buf.get(4..self.usable_size) else {
+                return false;
+            };
             let need = cap - out.len();
             let take_n = avail.len().min(need);
-            out.extend_from_slice(avail.get(..take_n)?);
+            let Some(chunk) = avail.get(..take_n) else {
+                return false;
+            };
+            out.extend_from_slice(chunk);
         }
 
-        Some(out)
+        true
     }
 
     fn traverse_table_btree(
@@ -364,6 +467,7 @@ impl SqliteReader {
         depth: u8,
         max_payload: usize,
         visited: &mut BTreeSet<u32>,
+        scratch: &mut ScanScratch,
         on_leaf_record: &mut dyn FnMut(&[u8]),
     ) {
         if pgno == 0
@@ -373,14 +477,18 @@ impl SqliteReader {
         {
             return;
         }
-        let Some(page) = self.read_page(pgno) else {
+        let mut page = scratch.free_pages.pop().unwrap_or_default();
+        if !self.read_page_into(pgno, &mut page) {
+            scratch.free_pages.push(page);
             return;
-        };
+        }
         let bhdr = if pgno == 1 { 100usize } else { 0usize };
         let Some(&page_type) = page.get(bhdr) else {
+            scratch.free_pages.push(page);
             return;
         };
         let Some(cell_count_u16) = read_be_u16(&page, bhdr + 3) else {
+            scratch.free_pages.push(page);
             return;
         };
         let cell_count = (cell_count_u16 as usize).min(2048);
@@ -392,17 +500,21 @@ impl SqliteReader {
                     let Some(cell_off_u16) = read_be_u16(&page, ptr_base + i * 2) else {
                         break;
                     };
-                    if let Some(payload) = self.extract_leaf_cell_payload(
+                    if self.extract_leaf_cell_payload_into(
                         &page,
                         cell_off_u16 as usize,
                         max_payload,
+                        &mut scratch.payload,
+                        &mut scratch.ovf_page,
                     ) {
-                        on_leaf_record(&payload);
+                        on_leaf_record(&scratch.payload);
                     }
                 }
+                scratch.free_pages.push(page);
             }
             0x05 => {
                 let Some(right_child) = read_be_u32(&page, bhdr + 8) else {
+                    scratch.free_pages.push(page);
                     return;
                 };
                 let ptr_base = bhdr + 12;
@@ -416,17 +528,21 @@ impl SqliteReader {
                     }
                 }
                 child_pages.push(right_child);
+                scratch.free_pages.push(page);
                 for child_pgno in child_pages {
                     self.traverse_table_btree(
                         child_pgno,
                         depth + 1,
                         max_payload,
                         visited,
+                        scratch,
                         on_leaf_record,
                     );
                 }
             }
-            _ => {}
+            _ => {
+                scratch.free_pages.push(page);
+            }
         }
     }
 
@@ -434,25 +550,33 @@ impl SqliteReader {
     pub fn find_table_rootpage(&self, table_name: &str) -> Option<u32> {
         let mut target_rootpage: Option<u32> = None;
         let mut master_visited = BTreeSet::new();
-        self.traverse_table_btree(1, 0, 16_384, &mut master_visited, &mut |payload| {
-            if target_rootpage.is_some() {
-                return;
-            }
-            let Some(cols) = decode_record_columns(payload, 5, false) else {
-                return;
-            };
-            let is_table = cols.first().and_then(SqliteValue::as_str) == Some("table");
-            let is_target = cols.get(1).and_then(SqliteValue::as_str) == Some(table_name);
-            if is_table && is_target {
-                if let Some(rp) = cols.get(3).and_then(SqliteValue::as_i64) {
-                    if let Ok(rp_u32) = u32::try_from(rp) {
-                        if rp_u32 >= 2 {
-                            target_rootpage = Some(rp_u32);
+        let mut scratch = ScanScratch::new();
+        self.traverse_table_btree(
+            1,
+            0,
+            16_384,
+            &mut master_visited,
+            &mut scratch,
+            &mut |payload| {
+                if target_rootpage.is_some() {
+                    return;
+                }
+                let Some(cols) = decode_record_columns(payload, 5, false) else {
+                    return;
+                };
+                let is_table = cols.first().and_then(SqliteValue::as_str) == Some("table");
+                let is_target = cols.get(1).and_then(SqliteValue::as_str) == Some(table_name);
+                if is_table && is_target {
+                    if let Some(rp) = cols.get(3).and_then(SqliteValue::as_i64) {
+                        if let Ok(rp_u32) = u32::try_from(rp) {
+                            if rp_u32 >= 2 {
+                                target_rootpage = Some(rp_u32);
+                            }
                         }
                     }
                 }
-            }
-        });
+            },
+        );
         target_rootpage
     }
 
@@ -466,11 +590,19 @@ impl SqliteReader {
         on_row: &mut dyn FnMut(Vec<SqliteValue>),
     ) {
         let mut visited = BTreeSet::new();
-        self.traverse_table_btree(rootpage, 0, max_payload, &mut visited, &mut |payload| {
-            if let Some(cols) = decode_record_columns(payload, max_cols, include_blobs) {
-                on_row(cols);
-            }
-        });
+        let mut scratch = ScanScratch::new();
+        self.traverse_table_btree(
+            rootpage,
+            0,
+            max_payload,
+            &mut visited,
+            &mut scratch,
+            &mut |payload| {
+                if let Some(cols) = decode_record_columns(payload, max_cols, include_blobs) {
+                    on_row(cols);
+                }
+            },
+        );
     }
 
     /// Zero-copy scan of a single BLOB column: parses serial types only up to `blob_col_idx`
@@ -483,7 +615,14 @@ impl SqliteReader {
         on_blob: &mut dyn FnMut(&[u8]),
     ) {
         let mut visited = BTreeSet::new();
-        self.traverse_table_btree(rootpage, 0, max_payload, &mut visited, &mut |payload| {
+        let mut scratch = ScanScratch::new();
+        self.traverse_table_btree(
+            rootpage,
+            0,
+            max_payload,
+            &mut visited,
+            &mut scratch,
+            &mut |payload| {
             let Some((hdr_size_u64, varint_len)) = read_sqlite_varint(payload, 0) else {
                 return;
             };
@@ -543,5 +682,84 @@ impl SqliteReader {
                 };
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn make_temp_pair(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("agy_sqlite_wal_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        (dir.join("test.db"), dir.join("test.db-wal"))
+    }
+
+    fn write_wal_frame(buf: &mut Vec<u8>, pgno: u32, commit_db_size: u32, salt1: u32, salt2: u32, page: &[u8]) {
+        let mut fhdr = [0u8; 24];
+        fhdr[0..4].copy_from_slice(&pgno.to_be_bytes());
+        fhdr[4..8].copy_from_slice(&commit_db_size.to_be_bytes());
+        fhdr[8..12].copy_from_slice(&salt1.to_be_bytes());
+        fhdr[12..16].copy_from_slice(&salt2.to_be_bytes());
+        buf.extend_from_slice(&fhdr);
+        buf.extend_from_slice(page);
+    }
+
+    #[test]
+    fn lazy_wal_offsets_commit_uncommitted_and_read_error_no_fallback() {
+        let (db_path, wal_path) = make_temp_pair("lazy_offsets");
+        let psize = 4096usize;
+        let salt1 = 0x1122_3344u32;
+        let salt2 = 0x5566_7788u32;
+
+        // 3-page SQLite file: page 1 valid header, page 2 = 0xAA, page 3 = 0xBB.
+        let mut db_bytes = vec![0u8; psize * 3];
+        db_bytes[0..16].copy_from_slice(b"SQLite format 3\0");
+        db_bytes[16..18].copy_from_slice(&(psize as u16).to_be_bytes());
+        db_bytes[psize..psize * 2].fill(0xAA);
+        db_bytes[psize * 2..psize * 3].fill(0xBB);
+        fs::write(&db_path, &db_bytes).unwrap();
+
+        // WAL: header + committed overwrite of page 2 (0xCC) + uncommitted overwrite of page 3 (0xDD).
+        let mut wal_bytes = Vec::new();
+        let mut whdr = [0u8; 32];
+        whdr[0..4].copy_from_slice(&0x377f_0682u32.to_be_bytes());
+        whdr[8..12].copy_from_slice(&(psize as u32).to_be_bytes());
+        whdr[16..20].copy_from_slice(&salt1.to_be_bytes());
+        whdr[20..24].copy_from_slice(&salt2.to_be_bytes());
+        wal_bytes.extend_from_slice(&whdr);
+
+        let page2_new = vec![0xCCu8; psize];
+        let page3_uncommitted = vec![0xDDu8; psize];
+        write_wal_frame(&mut wal_bytes, 2, 3, salt1, salt2, &page2_new);
+        write_wal_frame(&mut wal_bytes, 3, 0, salt1, salt2, &page3_uncommitted);
+        fs::write(&wal_path, &wal_bytes).unwrap();
+
+        let db_file = File::open(&db_path).unwrap();
+        let wal_file = File::open(&wal_path).unwrap();
+        let reader = SqliteReader::open(db_file, db_bytes.len() as u64, Some((wal_file, wal_bytes.len() as u64)))
+            .expect("open sqlite reader");
+
+        let mut buf = Vec::new();
+        assert!(reader.read_page_into(2, &mut buf));
+        assert!(buf.iter().all(|&b| b == 0xCC), "committed WAL frame must overwrite page 2");
+
+        assert!(reader.read_page_into(3, &mut buf));
+        assert!(buf.iter().all(|&b| b == 0xBB), "uncommitted WAL frame must be ignored");
+
+        // Truncating the WAL after open makes the lazy read fail without falling back to stale 0xAA DB page.
+        let mut trunc = OpenOptions::new().write(true).open(&wal_path).unwrap();
+        trunc.set_len(32).unwrap();
+        trunc.flush().unwrap();
+        assert!(!reader.read_page_into(2, &mut buf), "WAL read error must return false without stale DB fallback");
+
+        if let Some(dir) = db_path.parent() {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }

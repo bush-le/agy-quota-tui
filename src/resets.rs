@@ -106,17 +106,33 @@ struct WireResetEvent {
     detected_at_epoch: f64,
 }
 
-impl From<&ResetEvent> for WireResetEvent {
-    fn from(e: &ResetEvent) -> Self {
+#[derive(Serialize)]
+struct WireResetEventRef<'a> {
+    schema_version: u32,
+    event_id: &'a str,
+    profile_id: &'a str,
+    label: &'a str,
+    group_name: &'a str,
+    bucket_id: &'a str,
+    prev_fraction: f64,
+    new_fraction: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prev_reset_epoch: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_reset_epoch: Option<f64>,
+    prev_fetched_at_epoch: f64,
+    detected_at_epoch: f64,
+}
+
+impl<'a> From<&'a ResetEvent> for WireResetEventRef<'a> {
+    fn from(e: &'a ResetEvent) -> Self {
         Self {
             schema_version: e.schema_version,
-            event_id: e.event_id.clone(),
-            reset_kind: None,
-            profile_id: e.profile_id.clone(),
-            label: e.label.clone(),
-            group_name: e.group_name.clone(),
-            bucket_id: e.bucket_id.clone(),
-            window: None,
+            event_id: &e.event_id,
+            profile_id: &e.profile_id,
+            label: &e.label,
+            group_name: &e.group_name,
+            bucket_id: &e.bucket_id,
             prev_fraction: e.prev_fraction,
             new_fraction: e.new_fraction,
             prev_reset_epoch: e.prev_reset_epoch,
@@ -127,13 +143,22 @@ impl From<&ResetEvent> for WireResetEvent {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind")]
 enum ResetRecord {
     #[serde(rename = "b")]
     Baseline(BucketBaseline),
     #[serde(rename = "e")]
     Event(WireResetEvent),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind")]
+enum ResetRecordRef<'a> {
+    #[serde(rename = "b")]
+    Baseline(&'a BucketBaseline),
+    #[serde(rename = "e")]
+    Event(WireResetEventRef<'a>),
 }
 
 fn is_weekly_window(window: &str) -> bool {
@@ -314,13 +339,18 @@ pub fn normalize_group_key(group_name: &str) -> String {
 /// Compare healthy quota snapshots against stored `weekly` baselines, record newly
 /// detected early weekly resets into `store`, update baselines (including normal
 /// end-of-week rollovers), prune legacy non-weekly baselines and expired events, and
-/// return the newly emitted early resets (newest-first).
-pub fn detect_and_record_resets(
+/// return `(new_events, changed)` so callers can skip persistence when `store` was untouched.
+pub fn detect_and_record_resets_dirty(
     store: &mut ResetStore,
     snapshots: &[AccountSnapshot],
     now_epoch: f64,
-) -> Vec<ResetEvent> {
+) -> (Vec<ResetEvent>, bool) {
+    let mut changed = false;
+    let before_retain = store.baselines.len();
     store.baselines.retain(|_, b| is_weekly_window(&b.window));
+    if store.baselines.len() != before_retain {
+        changed = true;
+    }
 
     let effective_now = safe_epoch(Some(now_epoch)).unwrap_or(0.0);
     let mut seen_ids: BTreeSet<String> = store.events.iter().map(|e| e.event_id.clone()).collect();
@@ -378,8 +408,9 @@ pub fn detect_and_record_resets(
                     fetched_at_epoch: detected_at,
                 };
 
-                let Some(prev) = store.baselines.get(&key).cloned() else {
+                let Some(prev) = store.baselines.get(&key) else {
                     store.baselines.insert(key, next_baseline);
+                    changed = true;
                     continue;
                 };
 
@@ -431,19 +462,43 @@ pub fn detect_and_record_resets(
                             };
                             store.events.push(ev.clone());
                             new_events.push(ev);
+                            changed = true;
                         }
                     }
                 }
 
-                store.baselines.insert(key, next_baseline);
+                if *prev != next_baseline {
+                    store.baselines.insert(key, next_baseline);
+                    changed = true;
+                }
             }
         }
     }
 
+    let before_ev_len = store.events.len();
     sort_and_cap_events(&mut store.events, Some(effective_now));
+    if store.events.len() != before_ev_len {
+        changed = true;
+    }
     sort_and_cap_events(&mut new_events, Some(effective_now));
+    let before_b_len = store.baselines.len();
     cap_baselines(&mut store.baselines);
-    new_events
+    if store.baselines.len() != before_b_len {
+        changed = true;
+    }
+    (new_events, changed)
+}
+
+/// Compare healthy quota snapshots against stored `weekly` baselines, record newly
+/// detected early weekly resets into `store`, update baselines (including normal
+/// end-of-week rollovers), prune legacy non-weekly baselines and expired events, and
+/// return the newly emitted early resets (newest-first).
+pub fn detect_and_record_resets(
+    store: &mut ResetStore,
+    snapshots: &[AccountSnapshot],
+    now_epoch: f64,
+) -> Vec<ResetEvent> {
+    detect_and_record_resets_dirty(store, snapshots, now_epoch).0
 }
 
 /// Correlate early weekly resets across distinct profiles within `GLOBAL_CORRELATION_SECS`
@@ -771,31 +826,50 @@ pub fn load_reset_store(real_home: Option<&Path>) -> ResetStore {
 /// Atomically persist the reset store to `~/.cache/agy-tui/reset-events.jsonl` (`0600`).
 pub fn save_reset_store(store: &ResetStore, real_home: Option<&Path>) -> Result<(), SecurityError> {
     let cache_dir = get_safe_persistent_cache_dir(real_home)?;
-    let mut baselines = store.baselines.clone();
-    cap_baselines(&mut baselines);
-    let mut events = store.events.clone();
-    sort_and_cap_events(&mut events, None);
-
-    let mut out = String::new();
-    for baseline in baselines.values() {
-        let rec = ResetRecord::Baseline(baseline.clone());
-        let line = serde_json::to_string(&rec)
-            .map_err(|e| SecurityError(format!("Failed serializing reset baseline: {e}")))?;
-        out.push_str(&line);
-        out.push('\n');
+    let mut baseline_refs: Vec<&BucketBaseline> = store.baselines.values().collect();
+    if baseline_refs.len() > MAX_RESET_BASELINES {
+        baseline_refs.sort_by(|a, b| {
+            a.fetched_at_epoch.total_cmp(&b.fetched_at_epoch).then_with(|| {
+                (&a.profile_id, &a.group_name, &a.bucket_id)
+                    .cmp(&(&b.profile_id, &b.group_name, &b.bucket_id))
+            })
+        });
+        let excess = baseline_refs.len().saturating_sub(MAX_RESET_BASELINES);
+        baseline_refs.drain(..excess);
+        baseline_refs.sort_by(|a, b| {
+            (&a.profile_id, &a.group_name, &a.bucket_id)
+                .cmp(&(&b.profile_id, &b.group_name, &b.bucket_id))
+        });
     }
-    for event in &events {
-        let rec = ResetRecord::Event(WireResetEvent::from(event));
-        let line = serde_json::to_string(&rec)
+
+    let mut event_refs: Vec<&ResetEvent> = store.events.iter().collect();
+    event_refs.sort_by(|a, b| {
+        b.detected_at_epoch
+            .total_cmp(&a.detected_at_epoch)
+            .then_with(|| b.event_id.cmp(&a.event_id))
+    });
+    event_refs.truncate(MAX_RESET_EVENTS);
+
+    let mut out = Vec::with_capacity((baseline_refs.len() + event_refs.len()) * 220);
+    for baseline in baseline_refs {
+        let rec = ResetRecordRef::Baseline(baseline);
+        serde_json::to_writer(&mut out, &rec)
+            .map_err(|e| SecurityError(format!("Failed serializing reset baseline: {e}")))?;
+        out.push(b'\n');
+    }
+    for event in event_refs {
+        let prev_len = out.len();
+        let rec = ResetRecordRef::Event(WireResetEventRef::from(event));
+        serde_json::to_writer(&mut out, &rec)
             .map_err(|e| SecurityError(format!("Failed serializing reset event: {e}")))?;
-        if (out.len() + line.len() + 1) as u64 > MAX_RESET_FILE_BYTES {
+        out.push(b'\n');
+        if out.len() as u64 > MAX_RESET_FILE_BYTES {
+            out.truncate(prev_len);
             break;
         }
-        out.push_str(&line);
-        out.push('\n');
     }
 
-    atomic_write_jsonl(&cache_dir, RESET_EVENTS_FILENAME, out.as_bytes())?;
+    atomic_write_jsonl(&cache_dir, RESET_EVENTS_FILENAME, &out)?;
     Ok(())
 }
 
@@ -1018,7 +1092,7 @@ mod tests {
         let s1 = make_snap("p1", "Main", true, T0, "Gemini Models", "gw", "weekly", 0.20, Some(rep));
         let _ = detect_and_record_resets(&mut store, &[s1], T0);
         let s2 = make_snap("p1", "Main", true, T0 + 300.0, "Gemini Models", "gw", "weekly", 0.99, Some(rep + 604_800.0));
-        assert_eq!(detect_and_record_resets(&mut store, &[s2.clone()], T0 + 300.0).len(), 1);
+        assert_eq!(detect_and_record_resets(&mut store, std::slice::from_ref(&s2), T0 + 300.0).len(), 1);
 
         // Re-evaluating from identical baseline deduplicates by event_id.
         let key = ("p1".to_string(), "Gemini Models".to_string(), "gw".to_string());

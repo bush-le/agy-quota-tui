@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::security::{redact_sensitive_text, sanitize_terminal_text};
 
 pub const MAX_VALID_EPOCH: f64 = 4_102_444_800.0; // 2100-01-01T00:00:00Z
+const RESET_GAP_WARN_SECS: f64 = 900.0;
 
 pub fn safe_fraction(val: f64) -> f64 {
     if !val.is_finite() {
@@ -88,20 +89,7 @@ impl BucketQuota {
     }
 
     pub fn format_local_reset(&self) -> String {
-        let Some(ep) = safe_epoch(self.reset_epoch) else {
-            return String::new();
-        };
-        let secs = ep.trunc() as i64;
-        let Some(dt_utc) = DateTime::<Utc>::from_timestamp(secs, 0) else {
-            return String::new();
-        };
-        let dt_local = dt_utc.with_timezone(&Local);
-        let now_local = Local::now();
-        if dt_local.date_naive() == now_local.date_naive() {
-            dt_local.format("%H:%M").to_string()
-        } else {
-            dt_local.format("%d/%m %H:%M").to_string()
-        }
+        format_local_epoch(self.reset_epoch, Local::now())
     }
 
     pub fn from_json_value(v: &Value) -> Option<Self> {
@@ -231,19 +219,7 @@ impl SessionSummary {
     }
 
     pub fn format_relative_age(&self, now_epoch: f64) -> String {
-        if self.last_modified_epoch <= 0.0 || safe_epoch(Some(self.last_modified_epoch)).is_none() {
-            return "—".to_string();
-        }
-        let diff = (now_epoch - self.last_modified_epoch).max(0.0) as i64;
-        if diff < 60 {
-            "<1m".to_string()
-        } else if diff < 3600 {
-            format!("{}m", diff / 60)
-        } else if diff < 86400 {
-            format!("{}h", diff / 3600)
-        } else {
-            format!("{}d", diff / 86400)
-        }
+        format_relative_short(self.last_modified_epoch, now_epoch)
     }
 
     pub fn display_workspace(&self, real_home: Option<&std::path::Path>) -> String {
@@ -444,4 +420,117 @@ pub fn format_epoch_hms(epoch: f64) -> String {
     };
     let dt_local = Local.from_utc_datetime(&dt_utc.naive_utc());
     dt_local.format("%H:%M:%S").to_string()
+}
+
+/// Truncate `text` to at most `max_chars` Unicode scalar values, appending `…` when clipped.
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut indices = text.char_indices();
+    let Some((cut_idx, _)) = indices.nth(max_chars - 1) else {
+        return text.to_string();
+    };
+    if indices.next().is_none() {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        "…".to_string()
+    } else {
+        let mut out = String::with_capacity(cut_idx + '…'.len_utf8());
+        out.push_str(&text[..cut_idx]);
+        out.push('…');
+        out
+    }
+}
+
+/// Fit `text` to `target_width` Unicode scalar values, truncating with `…` or padding spaces on the right.
+pub fn pad_right(text: &str, target_width: usize) -> String {
+    if target_width == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count > target_width {
+        truncate_chars(text, target_width)
+    } else if count == target_width {
+        text.to_string()
+    } else {
+        let mut out = String::with_capacity(text.len() + (target_width - count));
+        out.push_str(text);
+        for _ in 0..(target_width - count) {
+            out.push(' ');
+        }
+        out
+    }
+}
+
+/// Format an elapsed duration (`<1m`/`Xm`/`Xh`/`Xd`), returning `"—"` when either epoch is invalid.
+pub fn format_relative_short(epoch: f64, now_epoch: f64) -> String {
+    let (Some(ep), Some(now_ep)) = (
+        safe_epoch(Some(epoch)).filter(|&t| t > 0.0),
+        safe_epoch(Some(now_epoch)),
+    ) else {
+        return "—".to_string();
+    };
+    let diff = (now_ep - ep).max(0.0) as i64;
+    if diff < 60 {
+        "<1m".to_string()
+    } else if diff < 3_600 {
+        format!("{}m", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h", diff / 3_600)
+    } else {
+        format!("{}d", diff / 86_400)
+    }
+}
+
+/// Format an optional epoch in local time relative to a caller-supplied `now_local` (`HH:MM` or `dd/mm HH:MM`).
+pub fn format_local_epoch(epoch: Option<f64>, now_local: DateTime<Local>) -> String {
+    let Some(ep) = safe_epoch(epoch) else {
+        return String::new();
+    };
+    let Some(dt_utc) = DateTime::<Utc>::from_timestamp(ep.trunc() as i64, 0) else {
+        return String::new();
+    };
+    let dt_local = dt_utc.with_timezone(&Local);
+    if dt_local.date_naive() == now_local.date_naive() {
+        dt_local.format("%H:%M").to_string()
+    } else {
+        dt_local.format("%d/%m %H:%M").to_string()
+    }
+}
+
+/// Format a fraction delta as `+XX%`, `-XX%`, or `0%`.
+pub fn format_delta_pct(prev_frac: f64, new_frac: f64) -> String {
+    let prev = (safe_fraction(prev_frac) * 100.0).round() as i32;
+    let next = (safe_fraction(new_frac) * 100.0).round() as i32;
+    let delta = next - prev;
+    if delta > 0 {
+        format!("+{delta}%")
+    } else if delta < 0 {
+        format!("{delta}%")
+    } else {
+        "0%".to_string()
+    }
+}
+
+/// Format a reset detection timestamp or window when the poll gap exceeds 15 minutes.
+pub fn format_strip_when(
+    prev_epoch: f64,
+    detected_epoch: f64,
+    now_local: DateTime<Local>,
+) -> String {
+    let gap = (detected_epoch - prev_epoch).abs();
+    if gap > RESET_GAP_WARN_SECS {
+        return crate::resets::format_detection_window(prev_epoch, detected_epoch);
+    }
+    let Some(ep) = safe_epoch(Some(detected_epoch)).filter(|&t| t > 0.0) else {
+        return "—".to_string();
+    };
+    let s = format_local_epoch(Some(ep), now_local);
+    if s.is_empty() {
+        "—".to_string()
+    } else {
+        s
+    }
 }

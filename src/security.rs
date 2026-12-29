@@ -8,6 +8,7 @@
 //! - Symlink-safe & hardlink-safe atomic JSON I/O (`O_NOFOLLOW`, `create_new`, mode `0600`/`0700`).
 //! - Deterministic state-machine stripping of ANSI CSI / OSC-52 clipboard escapes & secret redaction.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
@@ -279,11 +280,34 @@ fn is_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '~' | '+' | '/' | '=')
 }
 
-fn redact_prefix_token(input: &str, prefix: &str, min_tail: usize, replacement: &str) -> String {
-    let mut result = String::with_capacity(input.len());
+fn apply_redaction<'a>(cur: &mut Cow<'a, str>, f: impl FnOnce(&str) -> Option<String>) {
+    if let Some(updated) = f(cur.as_ref()) {
+        *cur = Cow::Owned(updated);
+    }
+}
+
+fn find_ascii_ci(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.len();
+    if n == 0 || h.len() < n {
+        return None;
+    }
+    h.windows(n)
+        .position(|w| w.iter().zip(needle_lower).all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb))
+}
+
+fn redact_prefix_token(
+    input: &str,
+    prefix: &str,
+    min_tail: usize,
+    replacement: &str,
+) -> Option<String> {
+    if !input.contains(prefix) {
+        return None;
+    }
+    let mut result: Option<String> = None;
     let mut rest = input;
     while let Some(idx) = rest.find(prefix) {
-        result.push_str(&rest[..idx]);
         let after_prefix = &rest[idx + prefix.len()..];
         let tail_len: usize = after_prefix
             .chars()
@@ -291,19 +315,31 @@ fn redact_prefix_token(input: &str, prefix: &str, min_tail: usize, replacement: 
             .map(char::len_utf8)
             .sum();
         if tail_len >= min_tail {
-            result.push_str(replacement);
+            let out = result.get_or_insert_with(|| {
+                let mut buf = String::with_capacity(input.len());
+                buf.push_str(&input[..input.len() - rest.len()]);
+                buf
+            });
+            out.push_str(&rest[..idx]);
+            out.push_str(replacement);
             rest = &after_prefix[tail_len..];
         } else {
-            result.push_str(prefix);
+            if let Some(out) = result.as_mut() {
+                out.push_str(&rest[..idx + prefix.len()]);
+            }
             rest = after_prefix;
         }
     }
-    result.push_str(rest);
-    result
+    if let Some(mut out) = result {
+        out.push_str(rest);
+        Some(out)
+    } else {
+        None
+    }
 }
 
-fn redact_query_params(input: &str) -> String {
-    let keys = [
+fn redact_query_params(input: &str) -> Cow<'_, str> {
+    const KEYS: [&str; 6] = [
         "code=",
         "state=",
         "access_token=",
@@ -311,10 +347,16 @@ fn redact_query_params(input: &str) -> String {
         "id_token=",
         "client_secret=",
     ];
-    let mut current = input.to_string();
-    for key in keys {
+    if !KEYS.iter().any(|k| input.contains(k)) {
+        return Cow::Borrowed(input);
+    }
+    let mut current = Cow::Borrowed(input);
+    for key in KEYS {
+        if !current.contains(key) {
+            continue;
+        }
         let mut out = String::with_capacity(current.len());
-        let mut rest = current.as_str();
+        let mut rest = current.as_ref();
         while let Some(idx) = rest.find(key) {
             out.push_str(&rest[..idx]);
             out.push_str(key);
@@ -328,16 +370,16 @@ fn redact_query_params(input: &str) -> String {
             rest = &after_key[val_len..];
         }
         out.push_str(rest);
-        current = out;
+        current = Cow::Owned(out);
     }
     current
 }
 
-fn redact_bearer(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+fn redact_bearer(input: &str) -> Option<String> {
+    let mut out: Option<String> = None;
     let mut rest = input;
-    while let Some(idx) = rest.to_ascii_lowercase().find("bearer ") {
-        out.push_str(&rest[..idx]);
+    let mut next_idx = find_ascii_ci(rest, b"bearer ");
+    while let Some(idx) = next_idx {
         let after = &rest[idx + 7..];
         let trimmed = after.trim_start();
         let tok_len: usize = trimmed
@@ -346,15 +388,28 @@ fn redact_bearer(input: &str) -> String {
             .map(char::len_utf8)
             .sum();
         if tok_len >= 6 {
-            out.push_str("Bearer [REDACTED]");
+            let buf = out.get_or_insert_with(|| {
+                let mut b = String::with_capacity(input.len());
+                b.push_str(&input[..input.len() - rest.len()]);
+                b
+            });
+            buf.push_str(&rest[..idx]);
+            buf.push_str("Bearer [REDACTED]");
             rest = &trimmed[tok_len..];
         } else {
-            out.push_str(&rest[idx..idx + 7]);
+            if let Some(buf) = out.as_mut() {
+                buf.push_str(&rest[..idx + 7]);
+            }
             rest = after;
         }
+        next_idx = find_ascii_ci(rest, b"bearer ");
     }
-    out.push_str(rest);
-    out
+    if let Some(mut buf) = out {
+        buf.push_str(rest);
+        Some(buf)
+    } else {
+        None
+    }
 }
 
 fn is_email_local_char(c: char) -> bool {
@@ -365,11 +420,11 @@ fn is_email_domain_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '.' | '-')
 }
 
-fn redact_emails(input: &str) -> String {
+fn redact_emails(input: &str) -> Option<String> {
     if !input.contains('@') {
-        return input.to_string();
+        return None;
     }
-    let mut out = String::with_capacity(input.len());
+    let mut out: Option<String> = None;
     let mut rest = input;
     while let Some(at_idx) = rest.find('@') {
         let before = &rest[..at_idx];
@@ -399,41 +454,60 @@ fn redact_emails(input: &str) -> String {
                 .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()));
 
         if valid_email {
-            out.push_str(&before[..before.len() - local_bytes]);
-            out.push_str("[REDACTED_EMAIL]");
+            let buf = out.get_or_insert_with(|| {
+                let mut b = String::with_capacity(input.len());
+                b.push_str(&input[..input.len() - rest.len()]);
+                b
+            });
+            buf.push_str(&before[..before.len() - local_bytes]);
+            buf.push_str("[REDACTED_EMAIL]");
             rest = &after[domain_part.len()..];
         } else {
-            out.push_str(before);
-            out.push('@');
+            if let Some(buf) = out.as_mut() {
+                buf.push_str(before);
+                buf.push('@');
+            }
             rest = after;
         }
     }
-    out.push_str(rest);
-    out
+    if let Some(mut buf) = out {
+        buf.push_str(rest);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+fn anonymize_home_path_opt(input: &str) -> Option<String> {
+    if let Ok(home) = get_real_home_dir() {
+        let home_str = home.to_string_lossy();
+        if home_str.len() > 1 && home_str != "/" && input.contains(home_str.as_ref()) {
+            return Some(input.replace(home_str.as_ref(), "~"));
+        }
+    }
+    None
 }
 
 /// Replace occurrences of the current user's real `$HOME` path with `~` to prevent username/path leaks in UI or logs.
 pub fn anonymize_home_path(input: &str) -> String {
-    if let Ok(home) = get_real_home_dir() {
-        let home_str = home.to_string_lossy();
-        if home_str.len() > 1 && home_str != "/" && input.contains(home_str.as_ref()) {
-            return input.replace(home_str.as_ref(), "~");
-        }
-    }
-    input.to_string()
+    anonymize_home_path_opt(input).unwrap_or_else(|| input.to_string())
 }
 
-fn redact_pem_blocks(input: &str) -> String {
+fn redact_pem_blocks(input: &str) -> Option<String> {
     const PEM_BEGIN_PREFIX: &str = "-----BEGIN ";
     const PEM_PRIVATE_SUFFIX: &str = "PRIVATE KEY-----";
     const PEM_END_PREFIX: &str = "-----END ";
-    let mut out = String::with_capacity(input.len());
+    if !input.contains(PEM_BEGIN_PREFIX) {
+        return None;
+    }
+    let mut out: Option<String> = None;
     let mut rest = input;
     while let Some(b_idx) = rest.find(PEM_BEGIN_PREFIX) {
-        out.push_str(&rest[..b_idx]);
         let after_begin = &rest[b_idx + PEM_BEGIN_PREFIX.len()..];
         let Some(suf_rel) = after_begin.find(PEM_PRIVATE_SUFFIX) else {
-            out.push_str(&rest[b_idx..b_idx + PEM_BEGIN_PREFIX.len()]);
+            if let Some(buf) = out.as_mut() {
+                buf.push_str(&rest[..b_idx + PEM_BEGIN_PREFIX.len()]);
+            }
             rest = after_begin;
             continue;
         };
@@ -443,11 +517,19 @@ fn redact_pem_blocks(input: &str) -> String {
                 .bytes()
                 .all(|b| b.is_ascii_uppercase() || b == b' ' || b == b'-');
         if !valid_label {
-            out.push_str(&rest[b_idx..b_idx + PEM_BEGIN_PREFIX.len()]);
+            if let Some(buf) = out.as_mut() {
+                buf.push_str(&rest[..b_idx + PEM_BEGIN_PREFIX.len()]);
+            }
             rest = after_begin;
             continue;
         }
-        out.push_str("[REDACTED_PRIVATE_KEY]");
+        let buf = out.get_or_insert_with(|| {
+            let mut b = String::with_capacity(input.len());
+            b.push_str(&input[..input.len() - rest.len()]);
+            b
+        });
+        buf.push_str(&rest[..b_idx]);
+        buf.push_str("[REDACTED_PRIVATE_KEY]");
         let after_header = &after_begin[suf_rel + PEM_PRIVATE_SUFFIX.len()..];
         if let Some(end_rel) = after_header.find(PEM_END_PREFIX) {
             let after_end_prefix = &after_header[end_rel + PEM_END_PREFIX.len()..];
@@ -459,19 +541,22 @@ fn redact_pem_blocks(input: &str) -> String {
         // Unclosed PEM header: redact remainder to avoid leaking partial key material.
         return out;
     }
-    out.push_str(rest);
-    out
+    if let Some(mut buf) = out {
+        buf.push_str(rest);
+        Some(buf)
+    } else {
+        None
+    }
 }
 
-fn redact_url_credentials(input: &str) -> String {
+fn redact_url_credentials(input: &str) -> Option<String> {
     if !input.contains("://") || !input.contains('@') {
-        return input.to_string();
+        return None;
     }
-    let mut out = String::with_capacity(input.len());
+    let mut out: Option<String> = None;
     let mut rest = input;
     while let Some(scheme_idx) = rest.find("://") {
         let after_scheme = &rest[scheme_idx + 3..];
-        out.push_str(&rest[..scheme_idx + 3]);
         // Authority ends at whitespace, '/', '?', '#', '"', or '\''
         let auth_len: usize = after_scheme
             .chars()
@@ -484,28 +569,39 @@ fn redact_url_credentials(input: &str) -> String {
         let authority = &after_scheme[..auth_len];
         if let Some(at_pos) = authority.rfind('@') {
             if authority[..at_pos].contains(':') {
-                out.push_str("[REDACTED]");
-                out.push_str(&authority[at_pos..]);
-            } else {
-                out.push_str(authority);
+                let buf = out.get_or_insert_with(|| {
+                    let mut b = String::with_capacity(input.len());
+                    b.push_str(&input[..input.len() - rest.len()]);
+                    b
+                });
+                buf.push_str(&rest[..scheme_idx + 3]);
+                buf.push_str("[REDACTED]");
+                buf.push_str(&authority[at_pos..]);
+                rest = &after_scheme[auth_len..];
+                continue;
             }
-        } else {
-            out.push_str(authority);
+        }
+        if let Some(buf) = out.as_mut() {
+            buf.push_str(&rest[..scheme_idx + 3]);
+            buf.push_str(authority);
         }
         rest = &after_scheme[auth_len..];
     }
-    out.push_str(rest);
-    out
+    if let Some(mut buf) = out {
+        buf.push_str(rest);
+        Some(buf)
+    } else {
+        None
+    }
 }
 
-fn redact_jwts(input: &str) -> String {
+fn redact_jwts(input: &str) -> Option<String> {
     if !input.contains("eyJ") {
-        return input.to_string();
+        return None;
     }
-    let mut out = String::with_capacity(input.len());
+    let mut out: Option<String> = None;
     let mut rest = input;
     while let Some(idx) = rest.find("eyJ") {
-        out.push_str(&rest[..idx]);
         let candidate_src = &rest[idx..];
         let tok_len: usize = candidate_src
             .chars()
@@ -513,21 +609,32 @@ fn redact_jwts(input: &str) -> String {
             .map(char::len_utf8)
             .sum();
         let tok = &candidate_src[..tok_len];
-        let parts: Vec<&str> = tok.split('.').collect();
+        let mut parts = tok.split('.');
         let is_jwt = tok.len() >= 30
-            && parts.len() == 3
-            && parts[0].len() >= 8
-            && parts[1].len() >= 8
-            && parts[2].len() >= 8;
+            && parts.next().is_some_and(|p| p.len() >= 8)
+            && parts.next().is_some_and(|p| p.len() >= 8)
+            && parts.next().is_some_and(|p| p.len() >= 8)
+            && parts.next().is_none();
         if is_jwt {
-            out.push_str("[REDACTED_JWT]");
-        } else {
-            out.push_str(tok);
+            let buf = out.get_or_insert_with(|| {
+                let mut b = String::with_capacity(input.len());
+                b.push_str(&input[..input.len() - rest.len()]);
+                b
+            });
+            buf.push_str(&rest[..idx]);
+            buf.push_str("[REDACTED_JWT]");
+        } else if let Some(buf) = out.as_mut() {
+            buf.push_str(&rest[..idx]);
+            buf.push_str(tok);
         }
         rest = &candidate_src[tok_len..];
     }
-    out.push_str(rest);
-    out
+    if let Some(mut buf) = out {
+        buf.push_str(rest);
+        Some(buf)
+    } else {
+        None
+    }
 }
 
 fn is_valid_ipv6_body(body: &str) -> bool {
@@ -629,22 +736,29 @@ fn parse_ipv4_len(s: &str) -> Option<usize> {
     Some(idx)
 }
 
-fn redact_ip_addresses(input: &str) -> String {
+fn redact_ip_addresses(input: &str) -> Option<String> {
     if !input.contains(':') && !input.contains('.') {
-        return input.to_string();
+        return None;
     }
+    const MAX_IPV6_BODY_BYTES: usize = 46;
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let mut out: Option<String> = None;
     let mut i = 0usize;
     while i < bytes.len() {
-        // 1. Bracketed IPv6: [2606:4700:...]:44546
+        // 1. Bracketed IPv6: [2606:4700:...]:44546 (bounded scan avoids O(n^2) on unclosed '[')
         if bytes[i] == b'[' {
-            if let Some(rel_end) = input[i + 1..].find(']') {
+            let search_end = (i + 1 + MAX_IPV6_BODY_BYTES).min(bytes.len());
+            if let Some(rel_end) = bytes[i + 1..search_end].iter().position(|&b| b == b']') {
                 let inner = &input[i + 1..i + 1 + rel_end];
                 if is_valid_ipv6_body(inner) {
                     let after_bracket = i + 1 + rel_end + 1;
                     let port_len = parse_port_suffix(&input[after_bracket..]);
-                    out.push_str("[REDACTED_IP]");
+                    let buf = out.get_or_insert_with(|| {
+                        let mut b = String::with_capacity(input.len());
+                        b.push_str(&input[..i]);
+                        b
+                    });
+                    buf.push_str("[REDACTED_IP]");
                     i = after_bracket + port_len;
                     continue;
                 }
@@ -673,7 +787,12 @@ fn redact_ip_addresses(input: &str) -> String {
             let next_is_word = end < bytes.len()
                 && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
             if !next_is_word && is_valid_ipv6_body(cand) {
-                out.push_str("[REDACTED_IP]");
+                let buf = out.get_or_insert_with(|| {
+                    let mut b = String::with_capacity(input.len());
+                    b.push_str(&input[..i]);
+                    b
+                });
+                buf.push_str("[REDACTED_IP]");
                 i = end;
                 continue;
             }
@@ -684,14 +803,21 @@ fn redact_ip_addresses(input: &str) -> String {
             if let Some(ip_len) = parse_ipv4_len(&input[i..]) {
                 let after_ip = i + ip_len;
                 let port_len = parse_port_suffix(&input[after_ip..]);
-                out.push_str("[REDACTED_IP]");
+                let buf = out.get_or_insert_with(|| {
+                    let mut b = String::with_capacity(input.len());
+                    b.push_str(&input[..i]);
+                    b
+                });
+                buf.push_str("[REDACTED_IP]");
                 i = after_ip + port_len;
                 continue;
             }
         }
 
         if let Some(ch) = input[i..].chars().next() {
-            out.push(ch);
+            if let Some(buf) = out.as_mut() {
+                buf.push(ch);
+            }
             i += ch.len_utf8();
         } else {
             break;
@@ -700,35 +826,57 @@ fn redact_ip_addresses(input: &str) -> String {
     out
 }
 
-fn redact_all_secrets(mut s: String) -> String {
-    s = redact_pem_blocks(&s);
-    s = redact_prefix_token(
-        &s,
-        "https://accounts.google.com/o/oauth2/",
-        1,
-        "[REDACTED_OAUTH_URL]",
-    );
-    s = redact_prefix_token(&s, "ya29.", 8, "[REDACTED_TOKEN]");
-    s = redact_prefix_token(&s, "1//", 8, "[REDACTED_REFRESH_TOKEN]");
-    s = redact_prefix_token(&s, "AIza", 16, "[REDACTED_API_KEY]");
-    s = redact_prefix_token(&s, "GOCSPX-", 8, "[REDACTED_CLIENT_SECRET]");
+fn redact_all_secrets(input: &str) -> Cow<'_, str> {
+    let mut cur = Cow::Borrowed(input);
+    apply_redaction(&mut cur, redact_pem_blocks);
+    apply_redaction(&mut cur, |s| {
+        redact_prefix_token(
+            s,
+            "https://accounts.google.com/o/oauth2/",
+            1,
+            "[REDACTED_OAUTH_URL]",
+        )
+    });
+    apply_redaction(&mut cur, |s| {
+        redact_prefix_token(s, "ya29.", 8, "[REDACTED_TOKEN]")
+    });
+    apply_redaction(&mut cur, |s| {
+        redact_prefix_token(s, "1//", 8, "[REDACTED_REFRESH_TOKEN]")
+    });
+    apply_redaction(&mut cur, |s| {
+        redact_prefix_token(s, "AIza", 16, "[REDACTED_API_KEY]")
+    });
+    apply_redaction(&mut cur, |s| {
+        redact_prefix_token(s, "GOCSPX-", 8, "[REDACTED_CLIENT_SECRET]")
+    });
     for gh_prefix in ["github_pat_", "ghp_", "gho_", "ghu_", "ghs_"] {
-        s = redact_prefix_token(&s, gh_prefix, 12, "[REDACTED_GH_TOKEN]");
+        apply_redaction(&mut cur, |s| {
+            redact_prefix_token(s, gh_prefix, 12, "[REDACTED_GH_TOKEN]")
+        });
     }
-    s = redact_prefix_token(&s, "sk-", 16, "[REDACTED_SECRET_KEY]");
-    s = redact_jwts(&s);
-    s = redact_url_credentials(&s);
-    s = redact_bearer(&s);
-    s = redact_query_params(&s);
-    s = redact_emails(&s);
-    s = redact_ip_addresses(&s);
-    anonymize_home_path(&s)
+    apply_redaction(&mut cur, |s| {
+        redact_prefix_token(s, "sk-", 16, "[REDACTED_SECRET_KEY]")
+    });
+    apply_redaction(&mut cur, redact_jwts);
+    apply_redaction(&mut cur, redact_url_credentials);
+    apply_redaction(&mut cur, redact_bearer);
+    if let Cow::Owned(updated) = redact_query_params(cur.as_ref()) {
+        cur = Cow::Owned(updated);
+    }
+    apply_redaction(&mut cur, redact_emails);
+    apply_redaction(&mut cur, redact_ip_addresses);
+    apply_redaction(&mut cur, anonymize_home_path_opt);
+    cur
 }
 
 /// Sanitize terminal escapes and redact OAuth tokens, refresh tokens, API keys, GitHub tokens,
 /// JWTs, PEM blocks, URL credentials, OAuth URLs, emails, IPv4/IPv6 addresses, and local HOME paths.
 pub fn redact_sensitive_text(raw: &str, max_chars: usize) -> String {
-    let s = redact_all_secrets(sanitize_terminal_text(raw, max_chars.saturating_mul(2)));
+    let sanitized = sanitize_terminal_text(raw, max_chars.saturating_mul(2));
+    let s = match redact_all_secrets(&sanitized) {
+        Cow::Borrowed(_) => sanitized,
+        Cow::Owned(redacted) => redacted,
+    };
     let count = s.chars().count();
     if count > max_chars && max_chars > 1 {
         let mut truncated: String = s.chars().take(max_chars - 1).collect();
@@ -888,12 +1036,23 @@ pub fn verify_safe_home_dir(path: &Path, real_home: Option<&Path>) -> Result<Pat
         )));
     }
 
-    let resolved = fs::canonicalize(&candidate).map_err(|e| {
-        SecurityError(format!(
-            "Cannot resolve profile home {}: {e}",
-            candidate.display()
-        ))
-    })?;
+    let already_canonical = if candidate == base_home {
+        true
+    } else if let (Some(parent), Some(name)) = (candidate.parent(), candidate.file_name()) {
+        parent == base_home && candidate == base_home.join(name)
+    } else {
+        false
+    };
+    let resolved = if already_canonical {
+        candidate
+    } else {
+        fs::canonicalize(&candidate).map_err(|e| {
+            SecurityError(format!(
+                "Cannot resolve profile home {}: {e}",
+                candidate.display()
+            ))
+        })?
+    };
 
     if !resolved.starts_with(&base_home) {
         return Err(SecurityError(format!(
@@ -903,36 +1062,44 @@ pub fn verify_safe_home_dir(path: &Path, real_home: Option<&Path>) -> Result<Pat
         )));
     }
 
-    let mut cur: &Path = &resolved;
-    loop {
-        let cur_meta = fs::symlink_metadata(cur).map_err(|e| {
-            SecurityError(format!("Cannot lstat directory {}: {e}", cur.display()))
-        })?;
-        if cur_meta.file_type().is_symlink() {
-            return Err(SecurityError(format!(
-                "Symlink component detected in path: {}",
-                cur.display()
-            )));
-        }
-        if cur_meta.uid() != uid {
-            return Err(SecurityError(format!(
-                "Directory {} owned by untrusted UID {}",
-                cur.display(),
-                cur_meta.uid()
-            )));
-        }
-        if (cur_meta.mode() & 0o022) != 0 {
-            return Err(SecurityError(format!(
-                "Directory {} is group/world-writable",
-                cur.display()
-            )));
-        }
-        if cur == base_home {
-            break;
-        }
-        match cur.parent() {
-            Some(p) if p != cur => cur = p,
-            _ => break,
+    if resolved != base_home {
+        let start_cur = if already_canonical {
+            resolved.parent()
+        } else {
+            Some(resolved.as_path())
+        };
+        if let Some(mut cur) = start_cur {
+            loop {
+                let cur_meta = fs::symlink_metadata(cur).map_err(|e| {
+                    SecurityError(format!("Cannot lstat directory {}: {e}", cur.display()))
+                })?;
+                if cur_meta.file_type().is_symlink() {
+                    return Err(SecurityError(format!(
+                        "Symlink component detected in path: {}",
+                        cur.display()
+                    )));
+                }
+                if cur_meta.uid() != uid {
+                    return Err(SecurityError(format!(
+                        "Directory {} owned by untrusted UID {}",
+                        cur.display(),
+                        cur_meta.uid()
+                    )));
+                }
+                if (cur_meta.mode() & 0o022) != 0 {
+                    return Err(SecurityError(format!(
+                        "Directory {} is group/world-writable",
+                        cur.display()
+                    )));
+                }
+                if cur == base_home {
+                    break;
+                }
+                match cur.parent() {
+                    Some(p) if p != cur => cur = p,
+                    _ => break,
+                }
+            }
         }
     }
 
@@ -941,34 +1108,42 @@ pub fn verify_safe_home_dir(path: &Path, real_home: Option<&Path>) -> Result<Pat
 
 /// Create or verify a private directory (no symlinks, owned by current UID, mode `0700`).
 pub fn ensure_private_dir(path: &Path, mode: u32) -> Result<PathBuf, SecurityError> {
-    if let Some(parent) = path.parent() {
-        if !parent.exists() {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)
-                .map_err(|e| {
-                    SecurityError(format!(
-                        "Failed to create parent directory {}: {e}",
-                        parent.display()
-                    ))
-                })?;
-        }
-    }
-
-    if !path.exists() {
-        if let Err(e) = DirBuilder::new().mode(mode).create(path) {
-            if e.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(SecurityError(format!(
-                    "Failed to create directory {}: {e}",
-                    path.display()
-                )));
+    let lst = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() && !parent.exists() {
+                    DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(parent)
+                        .map_err(|e| {
+                            SecurityError(format!(
+                                "Failed to create parent directory {}: {e}",
+                                parent.display()
+                            ))
+                        })?;
+                }
             }
+            if let Err(e) = DirBuilder::new().mode(mode).create(path) {
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(SecurityError(format!(
+                        "Failed to create directory {}: {e}",
+                        path.display()
+                    )));
+                }
+            }
+            fs::symlink_metadata(path).map_err(|e| {
+                SecurityError(format!("Cannot lstat directory {}: {e}", path.display()))
+            })?
         }
-    }
-
-    let lst = fs::symlink_metadata(path)
-        .map_err(|e| SecurityError(format!("Cannot lstat directory {}: {e}", path.display())))?;
+        Err(e) => {
+            return Err(SecurityError(format!(
+                "Cannot lstat directory {}: {e}",
+                path.display()
+            )));
+        }
+    };
 
     if lst.file_type().is_symlink() {
         return Err(SecurityError(format!(
@@ -1188,7 +1363,7 @@ pub fn build_host_env(real_home: Option<&Path>) -> Result<BTreeMap<String, Strin
     Ok(env_map)
 }
 
-pub const ALLOWED_PRIMING_MODELS: [&str; 6] = [
+const ALLOWED_PRIMING_MODELS: [&str; 6] = [
     "Gemini 4 Hydrogen (Low)",
     "Gemini 4 Hydrogen (Medium)",
     "Gemini 3.8 Flash (Low)",

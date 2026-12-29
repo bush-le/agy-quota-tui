@@ -16,7 +16,7 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
@@ -34,17 +34,18 @@ use ratatui::{
 use crate::analytics::{
     build_sparkline_chars_mode, compute_overview, compute_structured_coaching_rules,
     filter_sessions, format_age, format_tokens, rollup_sessions_with_thresholds, short_model_name,
-    AnalyticsOverview, RolledUpSession, RulePriority, TimeWindow,
+    AnalyticsOverview, CoachingRule, RolledUpSession, RulePriority, TimeWindow,
 };
 use crate::collector::{compute_recommendations, QuotaCollector};
 use crate::models::{
-    format_epoch_hms, now_epoch_secs, safe_epoch, safe_fraction, AccountSnapshot,
-    BestAccountRecommendation, BucketQuota, ProfileSpec, SessionSummary,
+    format_delta_pct, format_epoch_hms, format_local_epoch, format_strip_when, now_epoch_secs,
+    pad_right, safe_fraction, truncate_chars, AccountSnapshot, BestAccountRecommendation,
+    BucketQuota, ProfileSpec, SessionSummary,
 };
 use crate::profiles::{save_user_preferences, AppConfig, ALLOWED_THEMES};
 use crate::resets::{
-    correlate_global_resets, count_bonus_waves, format_detection_window, format_relative_ago,
-    BaselineKey, GlobalClusterInfo, ResetEvent,
+    correlate_global_resets, count_bonus_waves, format_relative_ago, BaselineKey,
+    GlobalClusterInfo, ResetEvent,
 };
 use crate::security::{
     copy_to_clipboard, format_resume_command_string, redact_sensitive_text,
@@ -62,7 +63,6 @@ const INSPECTOR_MAX_ERRORS: usize = 5;
 const RESET_BADGE_48H_SECS: f64 = 2.0 * 86_400.0;
 const RESET_STRIP_7D_SECS: f64 = 7.0 * 86_400.0;
 const RESET_STRIP_MAX_ROWS: usize = 3;
-const RESET_GAP_WARN_SECS: f64 = 900.0; // 15 minutes
 const TOAST_MAX_CHARS: usize = 72;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,8 +323,11 @@ pub struct DashboardState {
     pub last_analytics_epoch: f64,
     pub next_analytics_epoch: f64,
     pub inspector_diag: Option<(String, SessionDiagnostics)>,
+    inspector_diag_profile: String,
+    inspector_diag_size: u64,
     inspector_diag_mtime: u64,
     pub diag_cache: BTreeMap<String, (u64, SessionDiagnostics)>,
+    diag_cache_meta: BTreeMap<String, (String, u64)>,
     diag_cache_order: VecDeque<String>,
     pub inspector_scroll: u16,
     pub inspector_expanded: bool,
@@ -337,6 +340,7 @@ pub struct DashboardState {
     pub cached_top_profile_ids: BTreeSet<String>,
     pub cached_profile_7d_badges: BTreeMap<String, (String, bool)>,
     pub cached_overview: AnalyticsOverview,
+    pub cached_coaching_rules: Vec<CoachingRule>,
     pub cached_audit_indices: Vec<usize>,
     pub cached_live_count: usize,
     pub cached_global_clusters: BTreeMap<String, GlobalClusterInfo>,
@@ -360,6 +364,8 @@ impl DashboardState {
             }
             snapshots.insert(snap.profile_id.clone(), snap);
         }
+        let cached_overview = compute_overview(&[], TimeWindow::D7);
+        let cached_coaching_rules = compute_structured_coaching_rules(&cached_overview);
         let mut state = Self {
             profiles,
             next_poll_epoch: now + config.poll_interval as f64,
@@ -384,8 +390,11 @@ impl DashboardState {
             analytics_syncing: false,
             last_analytics_epoch: 0.0,
             inspector_diag: None,
+            inspector_diag_profile: String::new(),
+            inspector_diag_size: 0,
             inspector_diag_mtime: 0,
             diag_cache: BTreeMap::new(),
+            diag_cache_meta: BTreeMap::new(),
             diag_cache_order: VecDeque::new(),
             inspector_scroll: 0,
             inspector_expanded: false,
@@ -393,7 +402,8 @@ impl DashboardState {
             cached_recommendations: Vec::new(),
             cached_top_profile_ids: BTreeSet::new(),
             cached_profile_7d_badges: BTreeMap::new(),
-            cached_overview: compute_overview(&[], TimeWindow::D7),
+            cached_overview,
+            cached_coaching_rules,
             cached_audit_indices: Vec::new(),
             cached_live_count: 0,
             cached_global_clusters: BTreeMap::new(),
@@ -588,6 +598,7 @@ impl DashboardState {
             now_epoch,
         );
         self.cached_overview = compute_overview(&ov_sessions, self.analytics_window);
+        self.cached_coaching_rules = compute_structured_coaching_rules(&self.cached_overview);
 
         // 3. Sorted/filtered Sessions indices (All / Flagged / Live + optional live `/` search)
         let cutoff = self.analytics_window.cutoff_epoch(now_epoch);
@@ -677,6 +688,8 @@ impl DashboardState {
 
     pub fn reset_inspector(&mut self) {
         self.inspector_diag = None;
+        self.inspector_diag_profile.clear();
+        self.inspector_diag_size = 0;
         self.inspector_diag_mtime = 0;
         self.inspector_scroll = 0;
     }
@@ -761,62 +774,115 @@ impl DashboardState {
     }
 
     pub fn ensure_selected_diagnostics(&mut self) {
-        let Some(sess) = self.selected_audit_session().cloned() else {
+        let Some(sess) = self.selected_audit_session() else {
             self.inspector_diag = None;
+            self.inspector_diag_profile.clear();
+            self.inspector_diag_size = 0;
             self.inspector_diag_mtime = 0;
             return;
         };
-        let cid = &sess.root.conversation_id;
         let mtime = sess.root.transcript_mtime;
+        let size = sess.root.transcript_size;
         let same_cid = self
             .inspector_diag
             .as_ref()
-            .is_some_and(|(cur_cid, _)| cur_cid == cid);
-        if same_cid && self.inspector_diag_mtime == mtime {
+            .is_some_and(|(cur_cid, _)| cur_cid == &sess.root.conversation_id);
+        if same_cid
+            && self.inspector_diag_profile == sess.root.profile_id
+            && self.inspector_diag_size == size
+            && self.inspector_diag_mtime == mtime
+        {
             return;
         }
-        if let Some((cached_mtime, cached_diag)) = self.diag_cache.get(cid) {
-            if *cached_mtime == mtime {
-                self.inspector_diag = Some((cid.clone(), cached_diag.clone()));
-                self.inspector_diag_mtime = mtime;
-                if !same_cid {
-                    self.inspector_scroll = 0;
-                }
-                return;
+        let cid = sess.root.conversation_id.clone();
+        let profile_id = sess.root.profile_id.clone();
+        let meta_matches = match self.diag_cache_meta.get(&cid) {
+            Some((cached_prof, cached_size)) => {
+                cached_prof == &profile_id && *cached_size == size
             }
+            None => true,
+        };
+        let cache_hit = meta_matches
+            && self
+                .diag_cache
+                .get(&cid)
+                .is_some_and(|(cached_mtime, _)| *cached_mtime == mtime);
+        if cache_hit {
+            self.promote_diag_cache_lru(&cid);
+            if let Some((_, cached_diag)) = self.diag_cache.get(&cid) {
+                self.inspector_diag = Some((cid, cached_diag.clone()));
+            }
+            self.inspector_diag_profile = profile_id;
+            self.inspector_diag_size = size;
+            self.inspector_diag_mtime = mtime;
+            if !same_cid {
+                self.inspector_scroll = 0;
+            }
+            return;
         }
         let diag = self
             .profiles
             .iter()
-            .find(|p| p.id == sess.root.profile_id)
+            .find(|p| p.id == profile_id)
             .map(|p| {
                 analyze_session_diagnostics(
                     Path::new(&p.home_dir),
-                    cid,
+                    &cid,
                     INSPECTOR_MAX_ERRORS,
                     None,
                 )
             })
             .unwrap_or_default();
-        self.store_diag_cache(cid.clone(), mtime, diag.clone());
-        self.inspector_diag = Some((cid.clone(), diag));
+        self.store_diag_cache_with_meta(
+            cid.clone(),
+            Some((profile_id.clone(), size)),
+            mtime,
+            diag.clone(),
+        );
+        self.inspector_diag = Some((cid, diag));
+        self.inspector_diag_profile = profile_id;
+        self.inspector_diag_size = size;
         self.inspector_diag_mtime = mtime;
         if !same_cid {
             self.inspector_scroll = 0;
         }
     }
 
-    pub fn store_diag_cache(&mut self, cid: String, mtime: u64, diag: SessionDiagnostics) {
+    fn promote_diag_cache_lru(&mut self, cid: &str) {
+        self.diag_cache_order.retain(|k| k != cid);
+        self.diag_cache_order.push_back(cid.to_string());
+    }
+
+    fn store_diag_cache_with_meta(
+        &mut self,
+        cid: String,
+        meta: Option<(String, u64)>,
+        mtime: u64,
+        diag: SessionDiagnostics,
+    ) {
         if !self.diag_cache.contains_key(&cid) && self.diag_cache.len() >= DIAG_CACHE_CAP {
             while let Some(oldest) = self.diag_cache_order.pop_front() {
                 if self.diag_cache.remove(&oldest).is_some() {
+                    self.diag_cache_meta.remove(&oldest);
                     break;
                 }
             }
         }
         self.diag_cache_order.retain(|k| k != &cid);
         self.diag_cache_order.push_back(cid.clone());
+        match meta {
+            Some(m) => {
+                self.diag_cache_meta.insert(cid.clone(), m);
+            }
+            None => {
+                self.diag_cache_meta.remove(&cid);
+            }
+        }
         self.diag_cache.insert(cid, (mtime, diag));
+    }
+
+    pub fn store_diag_cache(&mut self, cid: String, mtime: u64, diag: SessionDiagnostics) {
+        self.store_diag_cache_with_meta(cid, None, mtime, diag);
     }
 
     pub fn update_analytics_data(&mut self, sessions: Vec<RolledUpSession>) {
@@ -856,7 +922,7 @@ impl DashboardState {
         }
     }
 
-    pub fn select_next_session(&mut self) {
+    fn shift_selected_session(&mut self, forward: bool) {
         let Some(prof) = self.profiles.get(self.selected_profile_idx) else {
             return;
         };
@@ -873,29 +939,22 @@ impl DashboardState {
             .copied()
             .unwrap_or(0)
             .min(len - 1);
-        let next = (cur + 1) % len;
+        let next = if forward {
+            (cur + 1) % len
+        } else if cur == 0 {
+            len - 1
+        } else {
+            cur - 1
+        };
         self.selected_session_idx.insert(prof.id.clone(), next);
     }
 
+    pub fn select_next_session(&mut self) {
+        self.shift_selected_session(true);
+    }
+
     pub fn select_prev_session(&mut self) {
-        let Some(prof) = self.profiles.get(self.selected_profile_idx) else {
-            return;
-        };
-        let Some(snap) = self.snapshots.get(&prof.id) else {
-            return;
-        };
-        let len = snap.recent_sessions.len();
-        if len == 0 {
-            return;
-        }
-        let cur = self
-            .selected_session_idx
-            .get(&prof.id)
-            .copied()
-            .unwrap_or(0)
-            .min(len - 1);
-        let prev = if cur == 0 { len - 1 } else { cur - 1 };
-        self.selected_session_idx.insert(prof.id.clone(), prev);
+        self.shift_selected_session(false);
     }
 
     pub fn selected_session(&self) -> Option<(&ProfileSpec, &SessionSummary)> {
@@ -1017,39 +1076,6 @@ fn format_pct_change(ev: &ResetEvent) -> String {
     let prev = (safe_fraction(ev.prev_fraction) * 100.0).round() as i32;
     let next = (safe_fraction(ev.new_fraction) * 100.0).round() as i32;
     format!("{prev}%→{next}%")
-}
-
-fn format_delta_pct(ev: &ResetEvent) -> String {
-    let prev = (safe_fraction(ev.prev_fraction) * 100.0).round() as i32;
-    let next = (safe_fraction(ev.new_fraction) * 100.0).round() as i32;
-    let delta = next - prev;
-    if delta >= 0 {
-        format!("+{delta}%")
-    } else {
-        format!("{delta}%")
-    }
-}
-
-fn format_strip_when(ev: &ResetEvent, now_epoch: f64) -> String {
-    let gap = (ev.detected_at_epoch - ev.prev_fetched_at_epoch).abs();
-    if gap > RESET_GAP_WARN_SECS {
-        return format_detection_window(ev.prev_fetched_at_epoch, ev.detected_at_epoch);
-    }
-    let Some(ep) = safe_epoch(Some(ev.detected_at_epoch)).filter(|&t| t > 0.0) else {
-        return "—".to_string();
-    };
-    let Some(dt_utc) = DateTime::<Utc>::from_timestamp(ep.trunc() as i64, 0) else {
-        return "—".to_string();
-    };
-    let det_local = dt_utc.with_timezone(&Local);
-    let same_day = safe_epoch(Some(now_epoch))
-        .and_then(|n| DateTime::<Utc>::from_timestamp(n.trunc() as i64, 0))
-        .is_some_and(|n_utc| n_utc.with_timezone(&Local).date_naive() == det_local.date_naive());
-    if same_day {
-        det_local.format("%H:%M").to_string()
-    } else {
-        det_local.format("%d/%m %H:%M").to_string()
-    }
 }
 
 fn format_countdown_no_minutes(bucket: &BucketQuota, now_epoch: f64) -> String {
@@ -1261,6 +1287,7 @@ fn build_toast_spans(toast: &ToastMessage, pal: &ThemePalette) -> Vec<Span<'stat
 fn build_reset_line(
     bucket: &BucketQuota,
     now_epoch: f64,
+    now_local: DateTime<Local>,
     inner_w: usize,
     early_ev: Option<&ResetEvent>,
     is_global: bool,
@@ -1285,7 +1312,7 @@ fn build_reset_line(
     } else {
         raw_cd_short
     };
-    let local = bucket.format_local_reset();
+    let local = format_local_epoch(bucket.reset_epoch, now_local);
     let local_part = if local.is_empty() {
         String::new()
     } else {
@@ -1378,37 +1405,6 @@ fn build_reset_line(
     Line::from(spans)
 }
 
-fn pad_group_name(name: &str, target_width: usize) -> String {
-    let count = name.chars().count();
-    if count >= target_width {
-        if target_width > 1 && count > target_width {
-            let mut s: String = name.chars().take(target_width - 1).collect();
-            s.push('…');
-            s
-        } else {
-            name.chars().take(target_width).collect()
-        }
-    } else {
-        format!("{name}{}", " ".repeat(target_width - count))
-    }
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let count = text.chars().count();
-    if count <= max_chars {
-        text.to_string()
-    } else if max_chars == 1 {
-        "…".to_string()
-    } else {
-        let mut s: String = text.chars().take(max_chars - 1).collect();
-        s.push('…');
-        s
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_account_card(
     frame: &mut Frame,
@@ -1421,6 +1417,7 @@ fn render_account_card(
     global_clusters: &BTreeMap<String, GlobalClusterInfo>,
     bucket_resets_48h: &BTreeMap<BaselineKey, ResetEvent>,
     now_epoch: f64,
+    now_local: DateTime<Local>,
     only_5h: bool,
     is_best: bool,
     is_syncing: bool,
@@ -1580,25 +1577,23 @@ fn render_account_card(
     let bar_width = if area.width >= 44 { 10 } else { 8 };
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(24);
 
-    let buckets_5h: Vec<(String, &BucketQuota)> = snap
-        .groups
-        .iter()
-        .flat_map(|g| {
-            let sname = g.short_name();
-            g.buckets
-                .iter()
-                .filter(|b| b.window == "5h")
-                .map(move |b| (sname.clone(), b))
-        })
-        .collect();
-    if !buckets_5h.is_empty() {
-        lines.push(Line::from(Span::styled(
-            " 5-HOUR LIMIT",
-            Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
-        )));
-        for (g_short, b) in &buckets_5h {
+    let mut has_5h = false;
+    for g in &snap.groups {
+        let g_short = if g.buckets.iter().any(|b| b.window == "5h") {
+            g.short_name()
+        } else {
+            continue;
+        };
+        for b in g.buckets.iter().filter(|b| b.window == "5h") {
+            if !has_5h {
+                has_5h = true;
+                lines.push(Line::from(Span::styled(
+                    " 5-HOUR LIMIT",
+                    Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+                )));
+            }
             let mut row_spans = vec![Span::styled(
-                format!("  {} ", pad_group_name(g_short, name_width)),
+                format!("  {} ", pad_right(&g_short, name_width)),
                 Style::default().fg(pal.fg).add_modifier(Modifier::BOLD),
             )];
             row_spans.extend(build_bar_spans(b.remaining_fraction, bar_width, pal));
@@ -1608,33 +1603,39 @@ fn render_account_card(
                 Style::default().fg(pct_col).add_modifier(Modifier::BOLD),
             ));
             lines.push(Line::from(row_spans));
-            lines.push(build_reset_line(b, now_epoch, inner_width, None, false, pal));
+            lines.push(build_reset_line(
+                b,
+                now_epoch,
+                now_local,
+                inner_width,
+                None,
+                false,
+                pal,
+            ));
         }
     }
 
     if !only_5h {
-        let buckets_wk: Vec<(String, String, &BucketQuota)> = snap
-            .groups
-            .iter()
-            .flat_map(|g| {
-                let sname = g.short_name();
-                g.buckets
-                    .iter()
-                    .filter(|b| b.window != "5h")
-                    .map(move |b| (g.name.clone(), sname.clone(), b))
-            })
-            .collect();
-        if !buckets_wk.is_empty() {
-            if !buckets_5h.is_empty() {
-                lines.push(Line::from(""));
-            }
-            lines.push(Line::from(Span::styled(
-                " WEEKLY LIMIT",
-                Style::default().fg(pal.purple).add_modifier(Modifier::BOLD),
-            )));
-            for (raw_gname, g_short, b) in &buckets_wk {
+        let mut has_wk = false;
+        for g in &snap.groups {
+            let g_short = if g.buckets.iter().any(|b| b.window != "5h") {
+                g.short_name()
+            } else {
+                continue;
+            };
+            for b in g.buckets.iter().filter(|b| b.window != "5h") {
+                if !has_wk {
+                    has_wk = true;
+                    if has_5h {
+                        lines.push(Line::from(""));
+                    }
+                    lines.push(Line::from(Span::styled(
+                        " WEEKLY LIMIT",
+                        Style::default().fg(pal.purple).add_modifier(Modifier::BOLD),
+                    )));
+                }
                 let mut row_spans = vec![Span::styled(
-                    format!("  {} ", pad_group_name(g_short, name_width)),
+                    format!("  {} ", pad_right(&g_short, name_width)),
                     Style::default().fg(pal.fg).add_modifier(Modifier::BOLD),
                 )];
                 row_spans.extend(build_bar_spans(b.remaining_fraction, bar_width, pal));
@@ -1644,13 +1645,22 @@ fn render_account_card(
                     Style::default().fg(pct_col).add_modifier(Modifier::BOLD),
                 ));
                 lines.push(Line::from(row_spans));
-                let bkey = (snap.profile_id.clone(), raw_gname.clone(), b.id.clone());
-                let early_ev = bucket_resets_48h.get(&bkey);
+                let early_ev = if bucket_resets_48h.is_empty() {
+                    None
+                } else {
+                    bucket_resets_48h
+                        .iter()
+                        .find(|((pid, gn, bid), _)| {
+                            pid == &snap.profile_id && gn == &g.name && bid == &b.id
+                        })
+                        .map(|(_, ev)| ev)
+                };
                 let is_global =
                     early_ev.is_some_and(|ev| global_clusters.contains_key(&ev.event_id));
                 lines.push(build_reset_line(
                     b,
                     now_epoch,
+                    now_local,
                     inner_width,
                     early_ev,
                     is_global,
@@ -1766,6 +1776,7 @@ fn render_early_resets_strip(
     state: &DashboardState,
     shown: usize,
     now_epoch: f64,
+    now_local: DateTime<Local>,
     pal: &ThemePalette,
 ) {
     let total = state.cached_early_7d_indices.len();
@@ -1814,8 +1825,8 @@ fn render_early_resets_strip(
             short_group_toast(&ev.group_name)
         );
         let chg = format_pct_change(ev);
-        let delta = format!("({})", format_delta_pct(ev));
-        let when = format_strip_when(ev, now_epoch);
+        let delta = format!("({})", format_delta_pct(ev.prev_fraction, ev.new_fraction));
+        let when = format_strip_when(ev.prev_fetched_at_epoch, ev.detected_at_epoch, now_local);
         let plain = format!("  {ago:<7} {tag_raw}  {prof_grp}  {chg} {delta}  {when}");
         if plain.chars().count() <= inner_w {
             lines.push(Line::from(vec![
@@ -1847,6 +1858,7 @@ fn render_quota_tab(
     area: Rect,
     state: &DashboardState,
     now_epoch: f64,
+    now_local: DateTime<Local>,
     pal: &ThemePalette,
 ) {
     let total_7d = state.cached_early_7d_indices.len();
@@ -2062,6 +2074,7 @@ fn render_quota_tab(
                 &state.cached_global_clusters,
                 &state.cached_bucket_resets_48h,
                 now_epoch,
+                now_local,
                 only_5h,
                 is_best,
                 state.is_syncing,
@@ -2073,7 +2086,7 @@ fn render_quota_tab(
     }
 
     if shown_7d > 0 {
-        render_early_resets_strip(frame, chunks[2], state, shown_7d, now_epoch, pal);
+        render_early_resets_strip(frame, chunks[2], state, shown_7d, now_epoch, now_local, pal);
     }
 }
 
@@ -2140,6 +2153,7 @@ fn build_sparkline_spans(
     use_min: bool,
     pal: &ThemePalette,
 ) -> Vec<Span<'static>> {
+    const GLYPH_STRS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
     build_sparkline_chars_mode(values, max_val, width, use_min)
         .into_iter()
         .map(|(ch, frac)| {
@@ -2158,7 +2172,17 @@ fn build_sparkline_spans(
             } else {
                 pal.best
             };
-            Span::styled(ch.to_string(), Style::default().fg(col))
+            let glyph = match ch {
+                '▁' => GLYPH_STRS[0],
+                '▂' => GLYPH_STRS[1],
+                '▃' => GLYPH_STRS[2],
+                '▄' => GLYPH_STRS[3],
+                '▅' => GLYPH_STRS[4],
+                '▆' => GLYPH_STRS[5],
+                '▇' => GLYPH_STRS[6],
+                _ => GLYPH_STRS[7],
+            };
+            Span::styled(glyph, Style::default().fg(col))
         })
         .collect()
 }
@@ -2316,7 +2340,7 @@ fn render_analytics_tab(
     };
 
     render_where_tokens_go_card(frame, top_left, ov, pal);
-    render_what_to_fix_card(frame, top_right, ov, pal);
+    render_what_to_fix_card(frame, top_right, &state.cached_coaching_rules, pal);
     render_waste_and_cache_card(frame, bot_left, ov, waste_pct, pal);
     render_habits_and_trend_card(frame, bot_right, ov, pal);
 }
@@ -2452,7 +2476,7 @@ fn render_where_tokens_go_card(
     let total_tok_denom = ov.total_tokens.max(1);
     let mut lines: Vec<Line<'static>> = vec![Line::from(vec![
         Span::styled(
-            pad_group_name(" TOP MODELS", name_w + bar_w + 3),
+            pad_right(" TOP MODELS", name_w + bar_w + 3),
             Style::default().fg(pal.purple).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
@@ -2477,7 +2501,7 @@ fn render_where_tokens_go_card(
         for g in ov.by_model.iter().take(4) {
             let short = short_model_name(&g.key);
             let mut row = vec![Span::styled(
-                format!(" {} ", pad_group_name(&short, name_w)),
+                format!(" {} ", pad_right(&short, name_w)),
                 Style::default().fg(pal.fg),
             )];
             row.extend(build_ratio_bar_spans(
@@ -2507,7 +2531,7 @@ fn render_where_tokens_go_card(
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
         Span::styled(
-            pad_group_name(" TOP PROJECTS", name_w + bar_w + 3),
+            pad_right(" TOP PROJECTS", name_w + bar_w + 3),
             Style::default().fg(pal.purple).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
@@ -2525,7 +2549,7 @@ fn render_where_tokens_go_card(
         .max(1);
     for g in ov.by_project.iter().take(4) {
         let mut row = vec![Span::styled(
-            format!(" {} ", pad_group_name(&g.key, name_w)),
+            format!(" {} ", pad_right(&g.key, name_w)),
             Style::default().fg(pal.fg),
         )];
         row.extend(build_ratio_bar_spans(g.total_tokens, max_p, bar_w, pal.ok, pal));
@@ -2578,11 +2602,11 @@ fn render_where_tokens_go_card(
 fn render_what_to_fix_card(
     frame: &mut Frame,
     area: Rect,
-    ov: &AnalyticsOverview,
+    rules: &[CoachingRule],
     pal: &ThemePalette,
 ) {
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for (idx, rule) in compute_structured_coaching_rules(ov).iter().enumerate() {
+    for (idx, rule) in rules.iter().enumerate() {
         if idx > 0 {
             lines.push(Line::from(""));
         }
@@ -2674,7 +2698,7 @@ fn render_waste_and_cache_card(
             let mut spans = vec![
                 Span::styled(" ■ ", Style::default().fg(col)),
                 Span::styled(
-                    format!("{} ", pad_group_name(lbl, 20)),
+                    format!("{} ", pad_right(lbl, 20)),
                     Style::default().fg(pal.fg),
                 ),
                 Span::styled(
@@ -2723,7 +2747,7 @@ fn render_waste_and_cache_card(
     ] {
         let share = (cnt as f64 / denom_cb) * 100.0;
         let mut row = vec![Span::styled(
-            format!(" {} ", pad_group_name(lbl, 13)),
+            format!(" {} ", pad_right(lbl, 13)),
             Style::default().fg(pal.fg),
         )];
         row.extend(build_ratio_bar_spans(
@@ -2781,7 +2805,7 @@ fn render_habits_and_trend_card(
             Style::default().fg(open_col).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            pad_group_name(
+            pad_right(
                 if short_open {
                     "Short openings"
                 } else {
@@ -2827,7 +2851,7 @@ fn render_habits_and_trend_card(
                 format!(" {icon} "),
                 Style::default().fg(col).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(pad_group_name(lbl, 19), Style::default().fg(pal.fg)),
+            Span::styled(pad_right(lbl, 19), Style::default().fg(pal.fg)),
             Span::styled(stat_txt, Style::default().fg(if cnt > 0 { pal.fg } else { pal.muted })),
         ];
         if show_verdict && cnt > 0 {
@@ -2935,13 +2959,13 @@ fn build_cache_breaks_lines(
     }
     let title = format!(
         " Cache Breaks · {}x (-{}) · {} ",
-        diag.cache_breaks.len(),
+        diag.total_cache_breaks.max(diag.cache_breaks.len()),
         format_tokens(diag.wasted_cache_tokens),
         parts.join(" · ")
     );
     let mut lines = Vec::new();
     for br in diag.cache_breaks.iter().take(limit) {
-        let pct_move = pad_group_name(&format!("{}%→{}%", br.prev_cache_pct, br.new_cache_pct), 8);
+        let pct_move = pad_right(&format!("{}%→{}%", br.prev_cache_pct, br.new_cache_pct), 8);
         let mut row = vec![
             Span::styled(
                 format!(" T#{:<3} ", br.turn_index),
@@ -3038,7 +3062,7 @@ fn build_tools_error_lines(
             Some(c) => format!("{}({c})", err.tool),
             None => err.tool.clone(),
         };
-        let tool_col = pad_group_name(&tool_lbl, 16);
+        let tool_col = pad_right(&tool_lbl, 16);
         lines.push(Line::from(vec![
             Span::styled(
                 format!(" #{:<3} ", err.step_index),
@@ -3300,7 +3324,7 @@ fn render_session_inspector_pane(
                 format!(
                     " Cache · {:.0}% · {} breaks ",
                     s.combined_cache_hit_ratio * 100.0,
-                    diag.cache_breaks.len()
+                    diag.total_cache_breaks.max(diag.cache_breaks.len())
                 ),
                 Style::default().fg(pal.ok),
             ),
@@ -3625,10 +3649,10 @@ fn render_sessions_tab(
                     Span::styled(
                         format!(
                             "{} {:>4} {} {} ",
-                            pad_group_name(s.short_id(), 8),
+                            pad_right(s.short_id(), 8),
                             format_age(s.effective_last_modified_epoch, now_epoch),
-                            pad_group_name(&s.root.profile_id, 5),
-                            pad_group_name(&s.root.project_name, 16),
+                            pad_right(&s.root.profile_id, 5),
+                            pad_right(&s.root.project_name, 16),
                         ),
                         Style::default().fg(pal.fg).bg(row_bg),
                     ),
@@ -3648,7 +3672,7 @@ fn render_sessions_tab(
                         Style::default().fg(pal.fg).bg(row_bg),
                     ),
                     Span::styled(
-                        format!("{} ", pad_group_name(&flags, 18)),
+                        format!("{} ", pad_right(&flags, 18)),
                         Style::default().fg(pal.warn).bg(row_bg),
                     ),
                     Span::styled(
@@ -3684,6 +3708,7 @@ fn render_sessions_tab(
 pub fn render_dashboard(frame: &mut Frame, state: &DashboardState) {
     let pal = palette_for_theme(&state.config.theme);
     let now_epoch = now_epoch_secs();
+    let now_local = Local::now();
     let area = frame.area();
 
     frame.render_widget(
@@ -3701,7 +3726,7 @@ pub fn render_dashboard(frame: &mut Frame, state: &DashboardState) {
         .split(area);
 
     // 1. Top Header Bar with 3 Tabs (left) & theme + live clock (right-aligned)
-    let clock_str = Local::now().format("%H:%M:%S").to_string();
+    let clock_str = now_local.format("%H:%M:%S").to_string();
     let tab_entries: Vec<(String, Style)> = TuiTab::ALL
         .iter()
         .map(|&tab| {
@@ -3789,7 +3814,7 @@ pub fn render_dashboard(frame: &mut Frame, state: &DashboardState) {
 
     // 2. Active Tab
     match state.active_tab {
-        TuiTab::Quota => render_quota_tab(frame, root_chunks[1], state, now_epoch, &pal),
+        TuiTab::Quota => render_quota_tab(frame, root_chunks[1], state, now_epoch, now_local, &pal),
         TuiTab::Analytics => render_analytics_tab(frame, root_chunks[1], state, now_epoch, &pal),
         TuiTab::Sessions => render_sessions_tab(frame, root_chunks[1], state, now_epoch, &pal),
     }
@@ -3940,6 +3965,32 @@ enum KeyAction {
     RefreshAnalytics,
 }
 
+fn persist_prefs(state: &DashboardState) {
+    save_user_preferences(
+        state.config.poll_interval,
+        &state.config.filter_mode,
+        &state.config.theme,
+        None,
+    );
+}
+
+fn prune_expired_triggered(set: &mut BTreeSet<(String, String, i64)>, now_epoch: f64) {
+    let cutoff = (now_epoch.trunc() as i64).saturating_sub(3_600);
+    set.retain(|(_, _, rep_sec)| *rep_sec >= cutoff);
+    if set.len() >= 256 {
+        let mut by_ts: Vec<(i64, (String, String, i64))> = set
+            .iter()
+            .cloned()
+            .map(|k| (k.2, k))
+            .collect();
+        by_ts.sort_by_key(|(ts, _)| *ts);
+        let drop_n = by_ts.len().saturating_sub(128);
+        for (_, k) in by_ts.into_iter().take(drop_n) {
+            set.remove(&k);
+        }
+    }
+}
+
 fn handle_tui_key(state: &mut DashboardState, key: KeyEvent) -> KeyAction {
     if matches!(key.code, KeyCode::Char('c')) && key.modifiers.contains(KeyModifiers::CONTROL) {
         return KeyAction::Quit;
@@ -4018,12 +4069,7 @@ fn handle_tui_key(state: &mut DashboardState, key: KeyEvent) -> KeyAction {
         }
         KeyCode::Char('t') | KeyCode::Char('T') => {
             state.cycle_theme();
-            save_user_preferences(
-                state.config.poll_interval,
-                &state.config.filter_mode,
-                &state.config.theme,
-                None,
-            );
+            persist_prefs(state);
             return KeyAction::Continue;
         }
         _ => {}
@@ -4088,21 +4134,11 @@ fn handle_tui_key(state: &mut DashboardState, key: KeyEvent) -> KeyAction {
             KeyCode::Char('r') | KeyCode::Char('R') => return KeyAction::RefreshQuota,
             KeyCode::Char('f') | KeyCode::Char('F') => {
                 state.toggle_filter();
-                save_user_preferences(
-                    state.config.poll_interval,
-                    &state.config.filter_mode,
-                    &state.config.theme,
-                    None,
-                );
+                persist_prefs(state);
             }
             KeyCode::Char('i') | KeyCode::Char('I') => {
                 state.cycle_interval();
-                save_user_preferences(
-                    state.config.poll_interval,
-                    &state.config.filter_mode,
-                    &state.config.theme,
-                    None,
-                );
+                persist_prefs(state);
             }
             _ => {}
         },
@@ -4254,7 +4290,7 @@ pub fn run_live_tui(collector: &Arc<QuotaCollector>, config: AppConfig) -> io::R
                         );
                         if now >= rep && !state.expired_triggered.contains(&key) {
                             if state.expired_triggered.len() >= 256 {
-                                state.expired_triggered.clear();
+                                prune_expired_triggered(&mut state.expired_triggered, now);
                             }
                             state.expired_triggered.insert(key);
                             should_poll_quota = true;
@@ -4571,25 +4607,26 @@ mod tests {
             now - 7_500.0, now - 7_200.0,
         );
 
+        let now_local = Local::now();
         for (inner_w, expect_sub) in [
             (30usize, "E:2h"),
             (38usize, "E:+35% 2h"),
             (46usize, "E:+35% 2h"),
             (62usize, "Early +35% 2h ago"),
         ] {
-            let txt = line_to_string(&build_reset_line(&bucket, now, inner_w, Some(&early), false, &pal));
+            let txt = line_to_string(&build_reset_line(&bucket, now, now_local, inner_w, Some(&early), false, &pal));
             assert!(txt.contains(expect_sub), "inner_w={inner_w}: expected {expect_sub:?} in {txt:?}");
             assert!(txt.chars().count() <= inner_w, "inner_w={inner_w}: wrapped: {txt:?}");
         }
-        let g_wide = line_to_string(&build_reset_line(&bucket, now, 62, Some(&early), true, &pal));
+        let g_wide = line_to_string(&build_reset_line(&bucket, now, now_local, 62, Some(&early), true, &pal));
         assert!(g_wide.contains("Global +35% 2h ago") && g_wide.chars().count() <= 62);
 
         let due_bucket = BucketQuota { reset_epoch: Some(now - 5.0), ..bucket.clone() };
         for inner_w in [28usize, 30] {
-            let txt = line_to_string(&build_reset_line(&due_bucket, now, inner_w, Some(&early), true, &pal));
+            let txt = line_to_string(&build_reset_line(&due_bucket, now, now_local, inner_w, Some(&early), true, &pal));
             assert!(txt.contains("Due") && txt.chars().count() <= inner_w, "Due wrap at {inner_w}: {txt:?}");
         }
-        let plain34 = line_to_string(&build_reset_line(&bucket, now, 34, None, false, &pal));
+        let plain34 = line_to_string(&build_reset_line(&bucket, now, now_local, 34, None, false, &pal));
         assert!(plain34.chars().count() <= 34, "plain wrapped at 34: {plain34:?}");
 
         // Card title reserves GLOBAL pill at 36, 40, 42 cols even while syncing.
@@ -4604,7 +4641,7 @@ mod tests {
             t.draw(|f| {
                 render_account_card(
                     f, Rect::new(0, 0, card_w, 12), 1, &profiles[0], Some(&snap), None,
-                    Some(&badge_val), &empty_clusters, &empty_b48, now, false, true, true, true, 0, &pal,
+                    Some(&badge_val), &empty_clusters, &empty_b48, now, now_local, false, true, true, true, 0, &pal,
                 );
             }).expect("draw card");
             let title_row = buffer_to_lines(&t)[0].clone();
@@ -4646,8 +4683,10 @@ mod tests {
     #[test]
     fn test_three_tab_header_latte_contrast_and_minute_rollover() {
         let now = 1_700_000_000.0;
-        let mut cfg = AppConfig::default();
-        cfg.theme = "catppuccin-latte".to_string();
+        let cfg = AppConfig {
+            theme: "catppuccin-latte".to_string(),
+            ..AppConfig::default()
+        };
         let mut state = DashboardState::new(
             sample_profiles(),
             cfg,
@@ -4694,5 +4733,58 @@ mod tests {
         assert!(state.refresh_reset_caches_if_stale(now + 7.0 * 86_400.0 + 60.0));
         assert!(state.cached_early_7d_indices.is_empty());
         assert_eq!(state.cached_bonus_waves_7d, 0);
+    }
+
+    #[test]
+    fn test_diag_cache_lru_and_expired_triggered_prune() {
+        let mut state = DashboardState::new(sample_profiles(), AppConfig::default(), Vec::new());
+        state.store_diag_cache_with_meta(
+            "cid-0".to_string(),
+            Some(("work".to_string(), 100)),
+            10,
+            SessionDiagnostics::default(),
+        );
+        for i in 1..DIAG_CACHE_CAP {
+            state.store_diag_cache(format!("cid-{i}"), 10, SessionDiagnostics::default());
+        }
+        // Promote cid-0 so cid-1 becomes oldest and is evicted instead of cid-0.
+        state.promote_diag_cache_lru("cid-0");
+        state.store_diag_cache("cid-new".to_string(), 10, SessionDiagnostics::default());
+        assert!(state.diag_cache.contains_key("cid-0"));
+        assert!(!state.diag_cache.contains_key("cid-1"));
+        assert!(state.diag_cache.contains_key("cid-new"));
+
+        // prune_expired_triggered drops >1h old entries while keeping recent ones.
+        let now = 1_700_010_000.0;
+        let mut set = BTreeSet::new();
+        for i in 0..200i64 {
+            set.insert(("work".to_string(), format!("old-{i}"), now as i64 - 7_200 + i));
+        }
+        for i in 0..60i64 {
+            set.insert(("work".to_string(), format!("rec-{i}"), now as i64 - 600 + i));
+        }
+        prune_expired_triggered(&mut set, now);
+        assert_eq!(set.len(), 60);
+        assert!(set.iter().all(|(_, id, _)| id.starts_with("rec-")));
+
+        // When >=256 entries are all recent, prune keeps newest 128.
+        let mut recent_only = BTreeSet::new();
+        for i in 0..260i64 {
+            recent_only.insert(("work".to_string(), format!("r-{i}"), now as i64 - 500 + i));
+        }
+        prune_expired_triggered(&mut recent_only, now);
+        assert_eq!(recent_only.len(), 128);
+        assert!(recent_only.contains(&("work".to_string(), "r-259".to_string(), now as i64 - 241)));
+        assert!(!recent_only.contains(&("work".to_string(), "r-0".to_string(), now as i64 - 500)));
+
+        // Shared helpers sanity checks.
+        assert_eq!(truncate_chars("abcdef", 4), "abc…");
+        assert_eq!(pad_right("ab", 5), "ab   ");
+        assert_eq!(pad_right("abcdef", 4), "abc…");
+        assert_eq!(format_delta_pct(0.2, 0.55), "+35%");
+        assert_eq!(format_delta_pct(0.5, 0.5), "0%");
+        assert_eq!(format_delta_pct(0.6, 0.4), "-20%");
+        assert_eq!(crate::models::format_relative_short(f64::NAN, now), "—");
+        assert_eq!(crate::models::format_relative_short(now - 90.0, now), "1m");
     }
 }

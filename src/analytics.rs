@@ -17,6 +17,18 @@ use crate::telemetry::{
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
 const DIM: &str = "\x1b[2m";
+const BOX_FOOTER: &str =
+    "╰───────────────────────────────────────────────────────────────────────────────────────────╯";
+
+fn score_color(score: u8, pal: &AnsiPalette) -> &str {
+    if score >= 80 {
+        &pal.green
+    } else if score >= 65 {
+        &pal.amber
+    } else {
+        &pal.red
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeWindow {
@@ -426,31 +438,35 @@ pub fn rollup_sessions_with_thresholds(
 
     let mut children_of: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
     for (key, item) in &by_key {
-        // Resolve ultimate root with cycle protection
-        let mut cur = key.clone();
-        let mut visited = BTreeSet::new();
-        visited.insert(cur.clone());
-        while let Some(next_p) = parent_of.get(&cur) {
-            if !visited.insert(next_p.clone()) {
-                break;
+        if parent_of.contains_key(key) {
+            // Resolve ultimate root with cycle protection (only for linked subagents)
+            let mut cur = key.clone();
+            let mut visited = BTreeSet::new();
+            visited.insert(cur.clone());
+            while let Some(next_p) = parent_of.get(&cur) {
+                if !visited.insert(next_p.clone()) {
+                    break;
+                }
+                cur = next_p.clone();
             }
-            cur = next_p.clone();
-        }
-        if cur != *key {
-            children_of.entry(cur).or_default().push(key.clone());
+            if cur != *key {
+                children_of.entry(cur).or_default().push(key.clone());
+            } else if item.nesting_depth == 0 {
+                children_of.entry(cur).or_default();
+            }
         } else if item.nesting_depth == 0 {
-            children_of.entry(cur).or_default();
+            children_of.entry(key.clone()).or_default();
         }
     }
 
-    let mut rolled = Vec::new();
+    let mut rolled = Vec::with_capacity(children_of.len());
     for (root_key, child_keys) in children_of {
-        let Some(root) = by_key.get(&root_key).cloned() else {
+        let Some(root) = by_key.remove(&root_key) else {
             continue;
         };
         let mut subagents: Vec<SessionMetrics> = child_keys
             .iter()
-            .filter_map(|ck| by_key.get(ck).cloned())
+            .filter_map(|ck| by_key.remove(ck))
             .collect();
         subagents.sort_by_key(|a| std::cmp::Reverse(a.total_tokens()));
 
@@ -709,18 +725,36 @@ pub struct AnalyticsOverview {
     pub idle_break_sessions: usize,
 }
 
-fn finalize_group_totals(map: BTreeMap<String, GroupTotals>) -> Vec<GroupTotals> {
+#[derive(Default)]
+struct GroupAcc {
+    sessions: usize,
+    turns: u32,
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    output_tokens: u64,
+    thinking_tokens: u64,
+}
+
+fn finalize_group_totals(map: BTreeMap<&str, GroupAcc>) -> Vec<GroupTotals> {
     let mut list: Vec<GroupTotals> = map
-        .into_values()
-        .map(|mut g| {
+        .into_iter()
+        .map(|(key, g)| {
             let prompt = g.input_tokens.saturating_add(g.cache_read_tokens);
-            g.total_tokens = prompt.saturating_add(g.output_tokens);
-            g.cache_hit_pct = if prompt == 0 {
-                0.0
-            } else {
-                (g.cache_read_tokens as f64 / prompt as f64) * 100.0
-            };
-            g
+            GroupTotals {
+                key: key.to_string(),
+                sessions: g.sessions,
+                turns: g.turns,
+                input_tokens: g.input_tokens,
+                cache_read_tokens: g.cache_read_tokens,
+                output_tokens: g.output_tokens,
+                thinking_tokens: g.thinking_tokens,
+                total_tokens: prompt.saturating_add(g.output_tokens),
+                cache_hit_pct: if prompt == 0 {
+                    0.0
+                } else {
+                    (g.cache_read_tokens as f64 / prompt as f64) * 100.0
+                },
+            }
         })
         .collect();
     list.sort_by_key(|g| std::cmp::Reverse(g.total_tokens));
@@ -766,12 +800,12 @@ pub fn compute_overview(
     let mut switch_sessions = 0usize;
     let mut idle_sessions = 0usize;
 
-    let mut model_map: BTreeMap<String, GroupTotals> = BTreeMap::new();
-    let mut project_map: BTreeMap<String, GroupTotals> = BTreeMap::new();
-    let mut profile_map: BTreeMap<String, GroupTotals> = BTreeMap::new();
+    let mut model_map: BTreeMap<&str, GroupAcc> = BTreeMap::new();
+    let mut project_map: BTreeMap<&str, GroupAcc> = BTreeMap::new();
+    let mut profile_map: BTreeMap<&str, GroupAcc> = BTreeMap::new();
     let mut daily_acc: BTreeMap<String, (usize, u64, u64, u64)> = BTreeMap::new();
-    let mut flag_map: BTreeMap<String, usize> = BTreeMap::new();
-    let mut slash_map: BTreeMap<String, usize> = BTreeMap::new();
+    let mut flag_map: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut slash_map: BTreeMap<&str, usize> = BTreeMap::new();
 
     for s in sessions {
         subagent_sessions += s.subagent_count;
@@ -819,18 +853,13 @@ pub fn compute_overview(
         }
 
         for fl in &s.evaluation.flags {
-            *flag_map.entry(fl.code.to_string()).or_insert(0) += 1;
+            *flag_map.entry(fl.code).or_insert(0) += 1;
         }
         for cmd in &s.root.slash_commands {
-            *slash_map.entry(cmd.clone()).or_insert(0) += 1;
+            *slash_map.entry(cmd.as_str()).or_insert(0) += 1;
         }
 
-        let p_entry = project_map
-            .entry(s.root.project_name.clone())
-            .or_insert_with(|| GroupTotals {
-                key: s.root.project_name.clone(),
-                ..Default::default()
-            });
+        let p_entry = project_map.entry(s.root.project_name.as_str()).or_default();
         p_entry.sessions += 1;
         p_entry.turns = p_entry.turns.saturating_add(s.combined_planner_turns);
         p_entry.input_tokens = p_entry.input_tokens.saturating_add(s.combined_input_tokens);
@@ -842,12 +871,7 @@ pub fn compute_overview(
             .thinking_tokens
             .saturating_add(s.combined_thinking_tokens);
 
-        let prof_entry = profile_map
-            .entry(s.root.profile_id.clone())
-            .or_insert_with(|| GroupTotals {
-                key: s.root.profile_id.clone(),
-                ..Default::default()
-            });
+        let prof_entry = profile_map.entry(s.root.profile_id.as_str()).or_default();
         prof_entry.sessions += 1;
         prof_entry.turns = prof_entry.turns.saturating_add(s.combined_planner_turns);
         prof_entry.input_tokens = prof_entry
@@ -870,14 +894,12 @@ pub fn compute_overview(
         d_entry.2 = d_entry.2.saturating_add(s.combined_cache_read_tokens);
         d_entry.3 = d_entry.3.saturating_add(s.combined_output_tokens);
 
-        let mut seen_models_in_session: BTreeSet<String> = BTreeSet::new();
+        let mut seen_models_in_session: BTreeSet<&str> = BTreeSet::new();
         for unit in std::iter::once(&s.root).chain(s.subagents.iter()) {
             for (m_name, mb) in &unit.models {
-                let m_entry = model_map.entry(m_name.clone()).or_insert_with(|| GroupTotals {
-                    key: m_name.clone(),
-                    ..Default::default()
-                });
-                if seen_models_in_session.insert(m_name.clone()) {
+                let m_key = m_name.as_str();
+                let m_entry = model_map.entry(m_key).or_default();
+                if seen_models_in_session.insert(m_key) {
                     m_entry.sessions += 1;
                 }
                 m_entry.turns = m_entry.turns.saturating_add(mb.turns);
@@ -922,13 +944,19 @@ pub fn compute_overview(
 
     let mut top_flags: Vec<FlagCount> = flag_map
         .into_iter()
-        .map(|(code, count)| FlagCount { code, count })
+        .map(|(code, count)| FlagCount {
+            code: code.to_string(),
+            count,
+        })
         .collect();
     top_flags.sort_by_key(|f| std::cmp::Reverse(f.count));
 
     let mut top_slash_commands: Vec<SlashCount> = slash_map
         .into_iter()
-        .map(|(command, count)| SlashCount { command, count })
+        .map(|(command, count)| SlashCount {
+            command: command.to_string(),
+            count,
+        })
         .collect();
     top_slash_commands.sort_by_key(|c| std::cmp::Reverse(c.count));
     top_slash_commands.truncate(10);
@@ -1301,13 +1329,7 @@ pub fn render_stats_to_stdout(overview: &AnalyticsOverview, theme: &str) {
     let red = &pal.red;
     let purple = &pal.purple;
 
-    let score_col = if overview.avg_score >= 80 {
-        green
-    } else if overview.avg_score >= 65 {
-        amber
-    } else {
-        red
-    };
+    let score_col = score_color(overview.avg_score, &pal);
 
     println!(
         "{BOLD}{blue}╭─ AGY LOCAL TELEMETRY & EFFICIENCY STATS · window: {} ─────────────────────────────────╮{RESET}",
@@ -1490,9 +1512,7 @@ pub fn render_stats_to_stdout(overview: &AnalyticsOverview, theme: &str) {
         );
     }
 
-    println!(
-        "{BOLD}{blue}╰───────────────────────────────────────────────────────────────────────────────────────────╯{RESET}"
-    );
+    println!("{BOLD}{blue}{BOX_FOOTER}{RESET}");
 }
 
 /// Render deep, visual 24-bit TrueColor local diagnostics for one session (`agy-top inspect`).
@@ -1511,13 +1531,8 @@ pub fn render_inspect_to_stdout(
     let red = &pal.red;
 
     let sc = session.evaluation.overall_score;
-    let sc_col = if sc >= 80 {
-        green
-    } else if sc >= 65 {
-        amber
-    } else {
-        red
-    };
+    let sc_col = score_color(sc, &pal);
+    let total_breaks = diag.total_cache_breaks.max(diag.cache_breaks.len());
     let waste_total = diag
         .wasted_cache_tokens
         .saturating_add(diag.wasted_bloat_tokens)
@@ -1598,7 +1613,7 @@ pub fn render_inspect_to_stdout(
         println!(
             "{BOLD}{blue}│{RESET} {text}Cache{RESET} {cache_spark}  {muted}{:.1}% · {} break(s){RESET}",
             session.combined_cache_hit_ratio * 100.0,
-            diag.cache_breaks.len()
+            total_breaks
         );
     }
 
@@ -1664,7 +1679,7 @@ pub fn render_inspect_to_stdout(
     if !diag.cache_breaks.is_empty() {
         println!(
             "{BOLD}{blue}│{RESET} {BOLD}{amber}CACHE BREAKS{RESET} {muted}({}x · -{}){RESET}",
-            diag.cache_breaks.len(),
+            total_breaks,
             format_tokens(diag.wasted_cache_tokens)
         );
         for br in diag.cache_breaks.iter().take(6) {
@@ -1726,9 +1741,7 @@ pub fn render_inspect_to_stdout(
         }
     }
 
-    println!(
-        "{BOLD}{blue}╰───────────────────────────────────────────────────────────────────────────────────────────╯{RESET}"
-    );
+    println!("{BOLD}{blue}{BOX_FOOTER}{RESET}");
 }
 
 pub fn render_sessions_to_stdout(sessions: &[&RolledUpSession], theme: &str) {
@@ -1737,9 +1750,7 @@ pub fn render_sessions_to_stdout(sessions: &[&RolledUpSession], theme: &str) {
     let blue = &pal.blue;
     let cyan = &pal.cyan;
     let text = &pal.text;
-    let green = &pal.green;
     let amber = &pal.amber;
-    let red = &pal.red;
     let muted = &pal.muted;
 
     println!(
@@ -1751,13 +1762,7 @@ pub fn render_sessions_to_stdout(sessions: &[&RolledUpSession], theme: &str) {
     );
     for s in sessions {
         let sc = s.evaluation.overall_score;
-        let sc_col = if sc >= 80 {
-            green
-        } else if sc >= 65 {
-            amber
-        } else {
-            red
-        };
+        let sc_col = score_color(sc, &pal);
         let flag_str = if s.evaluation.flags.is_empty() {
             "—".to_string()
         } else {
@@ -1782,7 +1787,5 @@ pub fn render_sessions_to_stdout(sessions: &[&RolledUpSession], theme: &str) {
             pad_right(&s.root.title, 30),
         );
     }
-    println!(
-        "{BOLD}{blue}╰───────────────────────────────────────────────────────────────────────────────────────────╯{RESET}"
-    );
+    println!("{BOLD}{blue}{BOX_FOOTER}{RESET}");
 }

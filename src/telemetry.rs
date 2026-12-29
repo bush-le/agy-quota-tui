@@ -100,12 +100,13 @@ impl SessionDiagnosticCounters {
             && self.late_constraint_turns == 0
             && self.raw_error_paste_turns == 0
     }
+}
 
-    pub fn total_estimated_waste(&self) -> u64 {
-        self.wasted_cache_miss_tokens
-            .saturating_add(self.wasted_bloat_replay_tokens)
-            .saturating_add(self.wasted_error_loop_tokens)
-    }
+fn contains_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && hay
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 fn detect_prompt_grounding(text: &str) -> bool {
@@ -123,18 +124,18 @@ fn detect_raw_error_paste(text: &str, char_len: usize) -> bool {
     if char_len < 700 || text.lines().count() < 6 {
         return false;
     }
-    let lower = text.to_ascii_lowercase();
-    const ERR_SIGS: [&str; 8] = [
-        "traceback",
-        "panicked at",
-        "error[e",
-        "command exited",
-        "stack backtrace",
-        "exception",
-        "securityerror",
-        "exit=101",
+    let bytes = text.as_bytes();
+    const ERR_SIGS: [&[u8]; 8] = [
+        b"traceback",
+        b"panicked at",
+        b"error[e",
+        b"command exited",
+        b"stack backtrace",
+        b"exception",
+        b"securityerror",
+        b"exit=101",
     ];
-    ERR_SIGS.iter().any(|s| lower.contains(s))
+    ERR_SIGS.iter().any(|s| contains_ascii_ci(bytes, s))
 }
 
 /// Decoded generation metrics from a single `gen_metadata.data` protobuf blob.
@@ -222,8 +223,24 @@ fn decode_pb_duration_ms(buf: &[u8]) -> u64 {
     secs.saturating_mul(1000).saturating_add(nanos / 1_000_000)
 }
 
-/// Pure-Rust wire-format decoder for Antigravity `gen_metadata.data` protobuf blobs.
-pub fn decode_gen_metadata_blob(blob: &[u8]) -> Option<GenMetaEntry> {
+/// Borrowed decoded generation metrics from a single `gen_metadata.data` protobuf blob.
+#[derive(Default)]
+struct RawGenMeta<'a> {
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    thinking_tokens: u64,
+    visible_output_tokens: u64,
+    context_est_tokens: u64,
+    context_limit_tokens: u64,
+    ttft_ms: u64,
+    stream_ms: u64,
+    model_slug: &'a str,
+    model_display: &'a str,
+    saw_numeric: bool,
+}
+
+fn decode_gen_metadata_raw(blob: &[u8]) -> Option<RawGenMeta<'_>> {
     if blob.is_empty() {
         return None;
     }
@@ -236,9 +253,8 @@ pub fn decode_gen_metadata_blob(blob: &[u8]) -> Option<GenMetaEntry> {
         }
     }
     let f1 = f1_bytes?;
-    let mut entry = GenMetaEntry::default();
+    let mut entry = RawGenMeta::default();
     let mut pos = 0;
-    let mut saw_any = false;
 
     while let Some((fn_num, wt, _, slice)) = next_pb_field(f1, &mut pos) {
         if wt != 2 {
@@ -254,23 +270,23 @@ pub fn decode_gen_metadata_blob(blob: &[u8]) -> Option<GenMetaEntry> {
                     match ufn {
                         2 => {
                             entry.input_tokens = uv;
-                            saw_any = true;
+                            entry.saw_numeric = true;
                         }
                         3 => {
                             entry.output_tokens = uv;
-                            saw_any = true;
+                            entry.saw_numeric = true;
                         }
                         5 => {
                             entry.cache_read_tokens = uv;
-                            saw_any = true;
+                            entry.saw_numeric = true;
                         }
                         9 => {
                             entry.thinking_tokens = uv;
-                            saw_any = true;
+                            entry.saw_numeric = true;
                         }
                         10 => {
                             entry.visible_output_tokens = uv;
-                            saw_any = true;
+                            entry.saw_numeric = true;
                         }
                         _ => {}
                     }
@@ -288,11 +304,11 @@ pub fn decode_gen_metadata_blob(blob: &[u8]) -> Option<GenMetaEntry> {
                             match k10 {
                                 1 => {
                                     entry.context_est_tokens = v10;
-                                    saw_any = true;
+                                    entry.saw_numeric = true;
                                 }
                                 4 => {
                                     entry.context_limit_tokens = v10;
-                                    saw_any = true;
+                                    entry.saw_numeric = true;
                                 }
                                 _ => {}
                             }
@@ -302,59 +318,199 @@ pub fn decode_gen_metadata_blob(blob: &[u8]) -> Option<GenMetaEntry> {
             }
             11 => {
                 entry.ttft_ms = decode_pb_duration_ms(slice);
-                saw_any = true;
+                entry.saw_numeric = true;
             }
             12 => {
                 entry.stream_ms = decode_pb_duration_ms(slice);
-                saw_any = true;
+                entry.saw_numeric = true;
             }
             19 => {
                 if let Ok(s) = std::str::from_utf8(slice) {
-                    let clean = sanitize_terminal_text(s, 80);
-                    if !clean.is_empty() {
-                        entry.model_slug = clean;
-                        saw_any = true;
-                    }
+                    entry.model_slug = s;
                 }
             }
             21 => {
                 if let Ok(s) = std::str::from_utf8(slice) {
-                    let clean = sanitize_terminal_text(s, 80);
-                    if !clean.is_empty() {
-                        entry.model_display = clean;
-                        saw_any = true;
-                    }
+                    entry.model_display = s;
                 }
             }
             _ => {}
         }
     }
 
-    if saw_any {
+    if entry.saw_numeric || !entry.model_slug.is_empty() || !entry.model_display.is_empty() {
         Some(entry)
     } else {
         None
     }
 }
 
-fn load_gen_metadata_with_dirs(dirs: &VerifiedTelemetryDirs, cid: &str) -> Vec<GenMetaEntry> {
-    let Some((db_v, wal_opt)) = dirs.open_conv_db_and_wal(cid) else {
-        return Vec::new();
+/// Pure-Rust wire-format decoder for Antigravity `gen_metadata.data` protobuf blobs.
+pub fn decode_gen_metadata_blob(blob: &[u8]) -> Option<GenMetaEntry> {
+    let raw = decode_gen_metadata_raw(blob)?;
+    let model_slug = if raw.model_slug.is_empty() {
+        String::new()
+    } else {
+        sanitize_terminal_text(raw.model_slug, 80)
     };
+    let model_display = if raw.model_display.is_empty() {
+        String::new()
+    } else {
+        sanitize_terminal_text(raw.model_display, 80)
+    };
+    if !raw.saw_numeric && model_slug.is_empty() && model_display.is_empty() {
+        return None;
+    }
+    Some(GenMetaEntry {
+        input_tokens: raw.input_tokens,
+        output_tokens: raw.output_tokens,
+        cache_read_tokens: raw.cache_read_tokens,
+        thinking_tokens: raw.thinking_tokens,
+        visible_output_tokens: raw.visible_output_tokens,
+        context_est_tokens: raw.context_est_tokens,
+        context_limit_tokens: raw.context_limit_tokens,
+        ttft_ms: raw.ttft_ms,
+        stream_ms: raw.stream_ms,
+        model_slug,
+        model_display,
+    })
+}
+
+#[derive(Default)]
+struct GenMetaAgg {
+    entry_count: usize,
+    in_sum: u64,
+    cread_sum: u64,
+    out_sum: u64,
+    thinking_sum: u64,
+    ctx_limit: u64,
+    ctx_est_peak: u64,
+    ttft_sum: u64,
+    stream_sum: u64,
+    latency_cnt: u32,
+    models: BTreeMap<String, ModelBreakdown>,
+    turn_ctxs: Vec<u64>,
+    thinking_samples: Vec<(u64, String, String)>,
+}
+
+fn add_model_turn(
+    mb: &mut ModelBreakdown,
+    inp: u64,
+    cread: u64,
+    outp: u64,
+    thinking: u64,
+) {
+    mb.turns = mb.turns.saturating_add(1);
+    mb.input_tokens = mb.input_tokens.saturating_add(inp);
+    mb.cache_read_tokens = mb.cache_read_tokens.saturating_add(cread);
+    mb.output_tokens = mb.output_tokens.saturating_add(outp);
+    mb.thinking_tokens = mb.thinking_tokens.saturating_add(thinking);
+}
+
+fn aggregate_gen_metadata_with_dirs(
+    dirs: &VerifiedTelemetryDirs,
+    cid: &str,
+    need_models: bool,
+    need_turn_ctxs: bool,
+    need_thinking_samples: bool,
+) -> Option<GenMetaAgg> {
+    let (db_v, wal_opt) = dirs.open_conv_db_and_wal(cid)?;
     let wal_pair = wal_opt.map(|w| (w.file, w.len));
-    let Some(reader) = SqliteReader::open(db_v.file, db_v.len, wal_pair) else {
-        return Vec::new();
-    };
-    let Some(rootpage) = reader.find_table_rootpage("gen_metadata") else {
-        return Vec::new();
-    };
-    let mut entries = Vec::new();
+    let reader = SqliteReader::open(db_v.file, db_v.len, wal_pair)?;
+    let rootpage = reader.find_table_rootpage("gen_metadata")?;
+    let mut agg = GenMetaAgg::default();
     reader.scan_table_column_blobs(rootpage, 1, 65_536, &mut |blob| {
-        if let Some(entry) = decode_gen_metadata_blob(blob) {
-            entries.push(entry);
+        let Some(raw) = decode_gen_metadata_raw(blob) else {
+            return;
+        };
+        if !raw.saw_numeric {
+            let slug_ok = !raw.model_slug.is_empty()
+                && !sanitize_terminal_text(raw.model_slug, 80).is_empty();
+            let disp_ok = !raw.model_display.is_empty()
+                && !sanitize_terminal_text(raw.model_display, 80).is_empty();
+            if !slug_ok && !disp_ok {
+                return;
+            }
+        }
+        agg.entry_count = agg.entry_count.saturating_add(1);
+        agg.in_sum = agg.in_sum.saturating_add(raw.input_tokens);
+        agg.cread_sum = agg.cread_sum.saturating_add(raw.cache_read_tokens);
+        agg.out_sum = agg.out_sum.saturating_add(raw.output_tokens);
+        agg.thinking_sum = agg.thinking_sum.saturating_add(raw.thinking_tokens);
+        if raw.context_limit_tokens > agg.ctx_limit {
+            agg.ctx_limit = raw.context_limit_tokens;
+        }
+        if raw.context_est_tokens > agg.ctx_est_peak {
+            agg.ctx_est_peak = raw.context_est_tokens;
+        }
+        if need_turn_ctxs {
+            if raw.context_est_tokens > 0 {
+                agg.turn_ctxs.push(raw.context_est_tokens);
+            } else {
+                let prompt_sum = raw.input_tokens.saturating_add(raw.cache_read_tokens);
+                if prompt_sum > 0 {
+                    agg.turn_ctxs.push(prompt_sum);
+                }
+            }
+        }
+        if raw.ttft_ms > 0 || raw.stream_ms > 0 {
+            agg.ttft_sum = agg.ttft_sum.saturating_add(raw.ttft_ms);
+            agg.stream_sum = agg.stream_sum.saturating_add(raw.stream_ms);
+            agg.latency_cnt = agg.latency_cnt.saturating_add(1);
+        }
+        if need_models {
+            let disp_clean = if !raw.model_display.is_empty() {
+                sanitize_terminal_text(raw.model_display, 80)
+            } else {
+                String::new()
+            };
+            let slug_src = if !disp_clean.is_empty() {
+                disp_clean.as_str()
+            } else {
+                raw.model_slug
+            };
+            if !slug_src.is_empty() {
+                let slug = canonical_model_slug(slug_src);
+                if let Some(mb) = agg.models.get_mut(&slug) {
+                    add_model_turn(
+                        mb,
+                        raw.input_tokens,
+                        raw.cache_read_tokens,
+                        raw.output_tokens,
+                        raw.thinking_tokens,
+                    );
+                } else {
+                    let mut mb = ModelBreakdown::default();
+                    add_model_turn(
+                        &mut mb,
+                        raw.input_tokens,
+                        raw.cache_read_tokens,
+                        raw.output_tokens,
+                        raw.thinking_tokens,
+                    );
+                    agg.models.insert(slug, mb);
+                }
+            }
+        }
+        if need_thinking_samples && raw.thinking_tokens > 0 {
+            let slug = if raw.model_slug.is_empty() {
+                String::new()
+            } else {
+                sanitize_terminal_text(raw.model_slug, 80)
+            };
+            let disp = if raw.model_display.is_empty() {
+                String::new()
+            } else {
+                sanitize_terminal_text(raw.model_display, 80)
+            };
+            agg.thinking_samples.push((raw.thinking_tokens, slug, disp));
         }
     });
-    entries
+    if agg.entry_count > 0 {
+        Some(agg)
+    } else {
+        None
+    }
 }
 
 /// Conversation metadata from `conversation_summaries.db` (includes subagents).
@@ -714,8 +870,66 @@ fn default_ctx_limit() -> u64 {
 }
 
 impl SessionMetrics {
-    pub fn total_prompt_tokens(&self) -> u64 {
-        self.input_tokens.saturating_add(self.cache_read_tokens)
+    fn empty(
+        profile_id: &str,
+        meta: &ConversationMeta,
+        history_slashes: &[String],
+        transcript_stat: Option<(u64, u64)>,
+        db_stat: Option<(u64, u64)>,
+        first_timestamp_epoch: f64,
+    ) -> Self {
+        let (transcript_size, transcript_mtime) = transcript_stat.unwrap_or((0, 0));
+        let (db_size, db_mtime) = db_stat.unwrap_or((0, 0));
+        Self {
+            schema_version: ANALYTICS_CACHE_SCHEMA_VERSION,
+            profile_id: profile_id.to_string(),
+            conversation_id: meta.conversation_id.clone(),
+            title: meta.title.clone(),
+            workspace_display: meta.workspace_display.clone(),
+            project_name: meta.project_name.clone(),
+            agent_name: meta.agent_name.clone(),
+            parent_cid: meta.parent_cid.clone(),
+            spawner_cid: meta.spawner_cid.clone(),
+            nesting_depth: meta.nesting_depth,
+            step_count: meta.step_count,
+            is_running: meta.is_running,
+            is_killed: meta.is_killed,
+            first_timestamp_epoch,
+            last_modified_epoch: meta.last_modified_epoch,
+            transcript_size,
+            transcript_mtime,
+            db_size,
+            db_mtime,
+            user_turns: 0,
+            planner_turns: 0,
+            first_prompt_chars: 0,
+            user_prompt_chars_sum: 0,
+            short_followup_turns: 0,
+            max_consecutive_short_followups: 0,
+            input_tokens: 0,
+            cache_read_tokens: 0,
+            output_tokens: 0,
+            thinking_tokens: 0,
+            thinking_tokens_exact: false,
+            peak_context_tokens: 0,
+            context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
+            turns_over_context_threshold: 0,
+            checkpoint_count: 0,
+            max_checkpoint_uncached_tokens: 0,
+            tool_calls_total: 0,
+            tool_errors_total: 0,
+            error_messages_total: 0,
+            max_consecutive_errors: 0,
+            subagent_invocations: 0,
+            skill_reads: 0,
+            slash_commands: history_slashes.iter().take(64).cloned().collect(),
+            avg_ttft_ms: 0,
+            avg_stream_ms: 0,
+            latency_samples: 0,
+            models: BTreeMap::new(),
+            tools: BTreeMap::new(),
+            signals: SessionDiagnosticCounters::default(),
+        }
     }
 
     pub fn total_tokens(&self) -> u64 {
@@ -743,13 +957,22 @@ pub struct ProfileFingerprint {
     pub summaries_wal_mtime: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "kind")]
 enum CacheRecord {
     #[serde(rename = "pf")]
     ProfileFp(ProfileFingerprint),
     #[serde(rename = "s")]
     Session(Box<SessionMetrics>),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind")]
+enum CacheRecordRef<'a> {
+    #[serde(rename = "pf")]
+    ProfileFp(&'a ProfileFingerprint),
+    #[serde(rename = "s")]
+    Session(&'a SessionMetrics),
 }
 
 /// Reusable in-RAM cache store (loaded once per CLI call or once per TUI session).
@@ -760,6 +983,66 @@ pub struct AnalyticsCacheStore {
 }
 
 // --- Zero-Allocation `serde::de::Visitor` types for streaming `transcript.jsonl` ---
+
+fn skip_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<bool, A::Error> {
+    let mut any = false;
+    while seq.next_element::<IgnoredAny>()?.is_some() {
+        any = true;
+    }
+    Ok(any)
+}
+
+fn skip_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<bool, A::Error> {
+    let mut any = false;
+    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {
+        any = true;
+    }
+    Ok(any)
+}
+
+macro_rules! visitor_null_some {
+    ($ty:ty, $empty:expr) => {
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok($empty)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok($empty)
+        }
+        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            <$ty>::deserialize(d)
+        }
+    };
+}
+
+macro_rules! visitor_skip_scalars {
+    ($empty:expr) => {
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok($empty)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok($empty)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok($empty)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok($empty)
+        }
+    };
+}
+
+macro_rules! visitor_skip_containers {
+    ($empty:expr) => {
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            skip_seq(seq)?;
+            Ok($empty)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            skip_map(map)?;
+            Ok($empty)
+        }
+    };
+}
 
 #[derive(Default)]
 struct ThinkingCharCount(usize);
@@ -775,23 +1058,8 @@ impl<'de> Deserialize<'de> for ThinkingCharCount {
             fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
                 Ok(ThinkingCharCount(v.chars().count()))
             }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(ThinkingCharCount(0))
-            }
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(ThinkingCharCount(0))
-            }
-            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-                ThinkingCharCount::deserialize(d)
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(ThinkingCharCount(0))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(ThinkingCharCount(0))
-            }
+            visitor_null_some!(ThinkingCharCount, ThinkingCharCount(0));
+            visitor_skip_containers!(ThinkingCharCount(0));
         }
         deserializer.deserialize_any(V)
     }
@@ -800,10 +1068,6 @@ impl<'de> Deserialize<'de> for ThinkingCharCount {
 fn is_permission_block_msg(s: &str) -> bool {
     let bytes = s.as_bytes();
     let head = &bytes[..bytes.len().min(512)];
-    fn contains_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
-        hay.windows(needle.len())
-            .any(|w| w.eq_ignore_ascii_case(needle))
-    }
     contains_ascii_ci(head, b"permission check failed")
         || contains_ascii_ci(head, b"denied by user")
         || contains_ascii_ci(head, b"user rejected")
@@ -842,23 +1106,8 @@ impl<'de> Deserialize<'de> for ContentSummary {
                     permission_block: is_permission_block_msg(body),
                 })
             }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(ContentSummary::default())
-            }
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(ContentSummary::default())
-            }
-            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-                ContentSummary::deserialize(d)
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(ContentSummary::default())
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(ContentSummary::default())
-            }
+            visitor_null_some!(ContentSummary, ContentSummary::default());
+            visitor_skip_containers!(ContentSummary::default());
         }
         deserializer.deserialize_any(V)
     }
@@ -880,42 +1129,19 @@ impl<'de> Deserialize<'de> for SkillMention {
                     v.contains("SKILL.md") || v.contains("/skills/"),
                 ))
             }
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(SkillMention(false))
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(SkillMention(false))
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(SkillMention(false))
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(SkillMention(false))
-            }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(SkillMention(false))
-            }
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(SkillMention(false))
-            }
-            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-                SkillMention::deserialize(d)
-            }
+            visitor_skip_scalars!(SkillMention(false));
+            visitor_null_some!(SkillMention, SkillMention(false));
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let mut found = false;
                 while let Some(SkillMention(m)) = seq.next_element()? {
-                    if m {
-                        found = true;
-                    }
+                    found |= m;
                 }
                 Ok(SkillMention(found))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut found = false;
                 while let Some((_, SkillMention(m))) = map.next_entry::<IgnoredAny, SkillMention>()? {
-                    if m {
-                        found = true;
-                    }
+                    found |= m;
                 }
                 Ok(SkillMention(found))
             }
@@ -945,32 +1171,16 @@ impl<'de> Deserialize<'de> for ErrorFlag {
                     permission_block: is_permission_block_msg(trimmed),
                 })
             }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(ErrorFlag::default())
-            }
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(ErrorFlag::default())
-            }
-            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-                ErrorFlag::deserialize(d)
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut any = false;
-                while seq.next_element::<IgnoredAny>()?.is_some() {
-                    any = true;
-                }
+            visitor_null_some!(ErrorFlag, ErrorFlag::default());
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
                 Ok(ErrorFlag {
-                    non_empty: any,
+                    non_empty: skip_seq(seq)?,
                     permission_block: false,
                 })
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut any = false;
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {
-                    any = true;
-                }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
                 Ok(ErrorFlag {
-                    non_empty: any,
+                    non_empty: skip_map(map)?,
                     permission_block: false,
                 })
             }
@@ -1028,7 +1238,7 @@ fn normalize_model_match_key(raw: &str) -> String {
 
 fn distribute_thinking_tokens(
     models: &mut BTreeMap<String, ModelBreakdown>,
-    gen_entries: &[GenMetaEntry],
+    thinking_samples: &[(u64, String, String)],
     gm_thinking_sum: u64,
 ) {
     if models.is_empty() || gm_thinking_sum == 0 {
@@ -1047,12 +1257,12 @@ fn distribute_thinking_tokens(
         .collect();
     let mut matched_sum: u64 = 0;
 
-    for g in gen_entries {
-        if g.thinking_tokens == 0 {
+    for (thinking_tokens, model_slug, model_display) in thinking_samples {
+        if *thinking_tokens == 0 {
             continue;
         }
-        let disp_key = normalize_model_match_key(&g.model_display);
-        let slug_key = normalize_model_match_key(&g.model_slug);
+        let disp_key = normalize_model_match_key(model_display);
+        let slug_key = normalize_model_match_key(model_slug);
         let matched = model_keys
             .iter()
             .find(|(_, mk)| {
@@ -1068,8 +1278,8 @@ fn distribute_thinking_tokens(
             });
         if let Some((orig_key, _)) = matched {
             if let Some(mb) = models.get_mut(orig_key) {
-                mb.thinking_tokens = mb.thinking_tokens.saturating_add(g.thinking_tokens);
-                matched_sum = matched_sum.saturating_add(g.thinking_tokens);
+                mb.thinking_tokens = mb.thinking_tokens.saturating_add(*thinking_tokens);
+                matched_sum = matched_sum.saturating_add(*thinking_tokens);
             }
         }
     }
@@ -1133,59 +1343,16 @@ fn parse_session_metrics_with_dirs(
     transcript_stat: Option<(u64, u64)>,
     db_stat: Option<(u64, u64)>,
 ) -> SessionMetrics {
-    let (transcript_size, transcript_mtime) = transcript_stat.unwrap_or((0, 0));
-    let (db_size, db_mtime) = db_stat.unwrap_or((0, 0));
-
-    let mut m = SessionMetrics {
-        schema_version: ANALYTICS_CACHE_SCHEMA_VERSION,
-        profile_id: profile_id.to_string(),
-        conversation_id: meta.conversation_id.clone(),
-        title: meta.title.clone(),
-        workspace_display: meta.workspace_display.clone(),
-        project_name: meta.project_name.clone(),
-        agent_name: meta.agent_name.clone(),
-        parent_cid: meta.parent_cid.clone(),
-        spawner_cid: meta.spawner_cid.clone(),
-        nesting_depth: meta.nesting_depth,
-        step_count: meta.step_count,
-        is_running: meta.is_running,
-        is_killed: meta.is_killed,
-        first_timestamp_epoch: 0.0,
-        last_modified_epoch: meta.last_modified_epoch,
-        transcript_size,
-        transcript_mtime,
-        db_size,
-        db_mtime,
-        user_turns: 0,
-        planner_turns: 0,
-        first_prompt_chars: 0,
-        user_prompt_chars_sum: 0,
-        short_followup_turns: 0,
-        max_consecutive_short_followups: 0,
-        input_tokens: 0,
-        cache_read_tokens: 0,
-        output_tokens: 0,
-        thinking_tokens: 0,
-        thinking_tokens_exact: false,
-        peak_context_tokens: 0,
-        context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-        turns_over_context_threshold: 0,
-        checkpoint_count: 0,
-        max_checkpoint_uncached_tokens: 0,
-        tool_calls_total: 0,
-        tool_errors_total: 0,
-        error_messages_total: 0,
-        max_consecutive_errors: 0,
-        subagent_invocations: 0,
-        skill_reads: 0,
-        slash_commands: history_slashes.iter().take(64).cloned().collect(),
-        avg_ttft_ms: 0,
-        avg_stream_ms: 0,
-        latency_samples: 0,
-        models: BTreeMap::new(),
-        tools: BTreeMap::new(),
-        signals: SessionDiagnosticCounters::default(),
-    };
+    let (transcript_size, _) = transcript_stat.unwrap_or((0, 0));
+    let (db_size, _) = db_stat.unwrap_or((0, 0));
+    let mut m = SessionMetrics::empty(
+        profile_id,
+        meta,
+        history_slashes,
+        transcript_stat,
+        db_stat,
+        0.0,
+    );
 
     let mut per_turn_contexts: Vec<u64> = Vec::new();
     let mut est_thinking_tokens: u64 = 0;
@@ -1359,11 +1526,13 @@ fn parse_session_metrics_with_dirs(
                         }
                         if let Some(slug) = cur_slug {
                             has_transcript_models = true;
-                            let mb = m.models.entry(slug.clone()).or_default();
-                            mb.turns = mb.turns.saturating_add(1);
-                            mb.input_tokens = mb.input_tokens.saturating_add(inp);
-                            mb.cache_read_tokens = mb.cache_read_tokens.saturating_add(cread);
-                            mb.output_tokens = mb.output_tokens.saturating_add(outp);
+                            if let Some(mb) = m.models.get_mut(&slug) {
+                                add_model_turn(mb, inp, cread, outp, 0);
+                            } else {
+                                let mut mb = ModelBreakdown::default();
+                                add_model_turn(&mut mb, inp, cread, outp, 0);
+                                m.models.insert(slug.clone(), mb);
+                            }
                             last_planner_model = Some(slug);
                         }
                         if prompt_tok > 0 {
@@ -1388,8 +1557,14 @@ fn parse_session_metrics_with_dirs(
                                 name
                             };
                             m.tool_calls_total = m.tool_calls_total.saturating_add(1);
-                            let tb = m.tools.entry(final_name.clone()).or_default();
-                            tb.calls = tb.calls.saturating_add(1);
+                            if let Some(tb) = m.tools.get_mut(&final_name) {
+                                tb.calls = tb.calls.saturating_add(1);
+                            } else {
+                                m.tools.insert(
+                                    final_name.clone(),
+                                    ToolBreakdown { calls: 1, errors: 0 },
+                                );
+                            }
 
                             if final_name == "invoke_subagent" || final_name == "swarm" {
                                 m.subagent_invocations = m.subagent_invocations.saturating_add(1);
@@ -1456,95 +1631,52 @@ fn parse_session_metrics_with_dirs(
         }
     }
 
-    let gen_entries = if db_size > 0 {
-        load_gen_metadata_with_dirs(dirs, &meta.conversation_id)
+    let need_gm_models = !has_transcript_models || m.models.is_empty();
+    let need_gm_turn_ctxs = !has_transcript_tokens && per_turn_contexts.is_empty();
+    let need_thinking_samples = m.models.len() > 1;
+    let gm_agg = if db_size > 0 {
+        aggregate_gen_metadata_with_dirs(
+            dirs,
+            &meta.conversation_id,
+            need_gm_models,
+            need_gm_turn_ctxs,
+            need_thinking_samples,
+        )
     } else {
-        Vec::new()
+        None
     };
 
-    if !gen_entries.is_empty() {
-        let mut gm_thinking_sum: u64 = 0;
-        let mut gm_in_sum: u64 = 0;
-        let mut gm_cread_sum: u64 = 0;
-        let mut gm_out_sum: u64 = 0;
-        let mut gm_ctx_limit: u64 = 0;
-        let mut gm_ctx_est_peak: u64 = 0;
-        let mut gm_ttft_sum: u64 = 0;
-        let mut gm_stream_sum: u64 = 0;
-        let mut gm_latency_cnt: u32 = 0;
-        let mut gm_models: BTreeMap<String, ModelBreakdown> = BTreeMap::new();
-        let mut gm_turn_ctxs: Vec<u64> = Vec::with_capacity(gen_entries.len());
-
-        for g in &gen_entries {
-            gm_in_sum = gm_in_sum.saturating_add(g.input_tokens);
-            gm_cread_sum = gm_cread_sum.saturating_add(g.cache_read_tokens);
-            gm_out_sum = gm_out_sum.saturating_add(g.output_tokens);
-            gm_thinking_sum = gm_thinking_sum.saturating_add(g.thinking_tokens);
-            if g.context_limit_tokens > gm_ctx_limit {
-                gm_ctx_limit = g.context_limit_tokens;
-            }
-            if g.context_est_tokens > gm_ctx_est_peak {
-                gm_ctx_est_peak = g.context_est_tokens;
-            }
-            if g.context_est_tokens > 0 {
-                gm_turn_ctxs.push(g.context_est_tokens);
-            } else {
-                let prompt_sum = g.input_tokens.saturating_add(g.cache_read_tokens);
-                if prompt_sum > 0 {
-                    gm_turn_ctxs.push(prompt_sum);
-                }
-            }
-            if g.ttft_ms > 0 || g.stream_ms > 0 {
-                gm_ttft_sum = gm_ttft_sum.saturating_add(g.ttft_ms);
-                gm_stream_sum = gm_stream_sum.saturating_add(g.stream_ms);
-                gm_latency_cnt = gm_latency_cnt.saturating_add(1);
-            }
-            let slug_src = if !g.model_display.is_empty() {
-                &g.model_display
-            } else {
-                &g.model_slug
-            };
-            if !slug_src.is_empty() {
-                let slug = canonical_model_slug(slug_src);
-                let mb = gm_models.entry(slug).or_default();
-                mb.turns = mb.turns.saturating_add(1);
-                mb.input_tokens = mb.input_tokens.saturating_add(g.input_tokens);
-                mb.cache_read_tokens = mb.cache_read_tokens.saturating_add(g.cache_read_tokens);
-                mb.output_tokens = mb.output_tokens.saturating_add(g.output_tokens);
-                mb.thinking_tokens = mb.thinking_tokens.saturating_add(g.thinking_tokens);
-            }
-        }
-
-        m.thinking_tokens = gm_thinking_sum;
+    if let Some(gm) = gm_agg {
+        m.thinking_tokens = gm.thinking_sum;
         m.thinking_tokens_exact = true;
 
-        if gm_ctx_limit > 0 {
-            m.context_limit_tokens = gm_ctx_limit;
+        if gm.ctx_limit > 0 {
+            m.context_limit_tokens = gm.ctx_limit;
         }
-        if gm_ctx_est_peak > m.peak_context_tokens {
-            m.peak_context_tokens = gm_ctx_est_peak;
+        if gm.ctx_est_peak > m.peak_context_tokens {
+            m.peak_context_tokens = gm.ctx_est_peak;
         }
-        if gm_latency_cnt > 0 {
-            m.latency_samples = gm_latency_cnt;
-            m.avg_ttft_ms = gm_ttft_sum / u64::from(gm_latency_cnt);
-            m.avg_stream_ms = gm_stream_sum / u64::from(gm_latency_cnt);
+        if gm.latency_cnt > 0 {
+            m.latency_samples = gm.latency_cnt;
+            m.avg_ttft_ms = gm.ttft_sum / u64::from(gm.latency_cnt);
+            m.avg_stream_ms = gm.stream_sum / u64::from(gm.latency_cnt);
         }
 
-        if !has_transcript_tokens && (gm_in_sum > 0 || gm_cread_sum > 0 || gm_out_sum > 0) {
-            m.input_tokens = gm_in_sum;
-            m.cache_read_tokens = gm_cread_sum;
-            m.output_tokens = gm_out_sum;
+        if !has_transcript_tokens && (gm.in_sum > 0 || gm.cread_sum > 0 || gm.out_sum > 0) {
+            m.input_tokens = gm.in_sum;
+            m.cache_read_tokens = gm.cread_sum;
+            m.output_tokens = gm.out_sum;
             if m.planner_turns == 0 {
-                m.planner_turns = gen_entries.len().min(u32::MAX as usize) as u32;
+                m.planner_turns = gm.entry_count.min(u32::MAX as usize) as u32;
             }
             if per_turn_contexts.is_empty() {
-                per_turn_contexts = gm_turn_ctxs;
+                per_turn_contexts = gm.turn_ctxs;
             }
         }
-        if (!has_transcript_models || m.models.is_empty()) && !gm_models.is_empty() {
-            m.models = gm_models;
-        } else if !m.models.is_empty() && gm_thinking_sum > 0 {
-            distribute_thinking_tokens(&mut m.models, &gen_entries, gm_thinking_sum);
+        if need_gm_models && !gm.models.is_empty() {
+            m.models = gm.models;
+        } else if !m.models.is_empty() && gm.thinking_sum > 0 {
+            distribute_thinking_tokens(&mut m.models, &gm.thinking_samples, gm.thinking_sum);
         }
     } else if est_thinking_tokens > 0 {
         m.thinking_tokens = est_thinking_tokens;
@@ -1592,58 +1724,14 @@ pub fn parse_session_metrics(
             db_stat,
         );
     }
-    let (ts, tm) = transcript_stat.unwrap_or((0, 0));
-    let (ds, dm) = db_stat.unwrap_or((0, 0));
-    SessionMetrics {
-        schema_version: ANALYTICS_CACHE_SCHEMA_VERSION,
-        profile_id: profile_id.to_string(),
-        conversation_id: meta.conversation_id.clone(),
-        title: meta.title.clone(),
-        workspace_display: meta.workspace_display.clone(),
-        project_name: meta.project_name.clone(),
-        agent_name: meta.agent_name.clone(),
-        parent_cid: meta.parent_cid.clone(),
-        spawner_cid: meta.spawner_cid.clone(),
-        nesting_depth: meta.nesting_depth,
-        step_count: meta.step_count,
-        is_running: meta.is_running,
-        is_killed: meta.is_killed,
-        first_timestamp_epoch: meta.last_modified_epoch,
-        last_modified_epoch: meta.last_modified_epoch,
-        transcript_size: ts,
-        transcript_mtime: tm,
-        db_size: ds,
-        db_mtime: dm,
-        user_turns: 0,
-        planner_turns: 0,
-        first_prompt_chars: 0,
-        user_prompt_chars_sum: 0,
-        short_followup_turns: 0,
-        max_consecutive_short_followups: 0,
-        input_tokens: 0,
-        cache_read_tokens: 0,
-        output_tokens: 0,
-        thinking_tokens: 0,
-        thinking_tokens_exact: false,
-        peak_context_tokens: 0,
-        context_limit_tokens: DEFAULT_CONTEXT_LIMIT_TOKENS,
-        turns_over_context_threshold: 0,
-        checkpoint_count: 0,
-        max_checkpoint_uncached_tokens: 0,
-        tool_calls_total: 0,
-        tool_errors_total: 0,
-        error_messages_total: 0,
-        max_consecutive_errors: 0,
-        subagent_invocations: 0,
-        skill_reads: 0,
-        slash_commands: history_slashes.iter().take(64).cloned().collect(),
-        avg_ttft_ms: 0,
-        avg_stream_ms: 0,
-        latency_samples: 0,
-        models: BTreeMap::new(),
-        tools: BTreeMap::new(),
-        signals: SessionDiagnosticCounters::default(),
-    }
+    SessionMetrics::empty(
+        profile_id,
+        meta,
+        history_slashes,
+        transcript_stat,
+        db_stat,
+        meta.last_modified_epoch,
+    )
 }
 
 pub fn load_analytics_cache_store(real_home: Option<&Path>) -> AnalyticsCacheStore {
@@ -1703,15 +1791,19 @@ fn save_analytics_cache_store(store: &AnalyticsCacheStore, real_home: Option<&Pa
         .saturating_add(store.sessions.len().saturating_mul(260));
     let mut buf = Vec::with_capacity(est_bytes);
     for fp in store.profiles.values() {
-        if let Ok(line) = serde_json::to_vec(&CacheRecord::ProfileFp(fp.clone())) {
-            buf.extend_from_slice(&line);
+        let start = buf.len();
+        if serde_json::to_writer(&mut buf, &CacheRecordRef::ProfileFp(fp)).is_ok() {
             buf.push(b'\n');
+        } else {
+            buf.truncate(start);
         }
     }
     for entry in store.sessions.values() {
-        if let Ok(line) = serde_json::to_vec(&CacheRecord::Session(Box::new(entry.clone()))) {
-            buf.extend_from_slice(&line);
+        let start = buf.len();
+        if serde_json::to_writer(&mut buf, &CacheRecordRef::Session(entry)).is_ok() {
             buf.push(b'\n');
+        } else {
+            buf.truncate(start);
         }
     }
     if (buf.len() as u64) <= MAX_ANALYTICS_CACHE_BYTES {
@@ -1736,9 +1828,11 @@ pub fn collect_all_profile_sessions_with_store(
     store: &mut AnalyticsCacheStore,
     real_home: Option<&Path>,
 ) -> Vec<SessionMetrics> {
-    let mut all_sessions: Vec<SessionMetrics> = Vec::new();
+    use std::collections::BTreeSet;
+
     let mut new_profiles: BTreeMap<String, ProfileFingerprint> = BTreeMap::new();
-    let mut new_sessions_map: BTreeMap<(String, String), SessionMetrics> = BTreeMap::new();
+    let mut fast_profile_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut slow_kept_keys: BTreeSet<(String, String)> = BTreeSet::new();
     let mut profile_dirs: Vec<VerifiedTelemetryDirs> = Vec::with_capacity(profiles.len());
     let mut dirty_jobs: Vec<DirtyJob> = Vec::new();
     let mut any_dirty = false;
@@ -1795,13 +1889,7 @@ pub fn collect_all_profile_sessions_with_store(
                     }
                     if fast_ok {
                         new_profiles.insert(prof.id.clone(), cur_fp);
-                        for s in prof_cached {
-                            new_sessions_map.insert(
-                                (s.profile_id.clone(), s.conversation_id.clone()),
-                                s.clone(),
-                            );
-                            all_sessions.push(s.clone());
-                        }
+                        fast_profile_ids.insert(prof.id.as_str());
                         continue;
                     }
                 }
@@ -1824,26 +1912,24 @@ pub fn collect_all_profile_sessions_with_store(
             let (d_sz, d_mt) = db_stat.unwrap_or((0, 0));
             let key = (prof.id.clone(), meta.conversation_id.clone());
 
-            if let Some(cached) = store.sessions.get(&key) {
+            if let Some(cached) = store.sessions.get_mut(&key) {
                 if cached.transcript_size == t_sz
                     && cached.transcript_mtime == t_mt
                     && cached.db_size == d_sz
                     && cached.db_mtime == d_mt
                 {
-                    let mut updated = cached.clone();
-                    updated.title = meta.title;
-                    updated.workspace_display = meta.workspace_display;
-                    updated.project_name = meta.project_name;
-                    updated.agent_name = meta.agent_name;
-                    updated.parent_cid = meta.parent_cid;
-                    updated.spawner_cid = meta.spawner_cid;
-                    updated.nesting_depth = meta.nesting_depth;
-                    updated.step_count = meta.step_count;
-                    updated.is_running = meta.is_running;
-                    updated.is_killed = meta.is_killed;
-                    updated.last_modified_epoch = meta.last_modified_epoch;
-                    new_sessions_map.insert(key, updated.clone());
-                    all_sessions.push(updated);
+                    cached.title = meta.title;
+                    cached.workspace_display = meta.workspace_display;
+                    cached.project_name = meta.project_name;
+                    cached.agent_name = meta.agent_name;
+                    cached.parent_cid = meta.parent_cid;
+                    cached.spawner_cid = meta.spawner_cid;
+                    cached.nesting_depth = meta.nesting_depth;
+                    cached.step_count = meta.step_count;
+                    cached.is_running = meta.is_running;
+                    cached.is_killed = meta.is_killed;
+                    cached.last_modified_epoch = meta.last_modified_epoch;
+                    slow_kept_keys.insert(key);
                     continue;
                 }
             }
@@ -1872,6 +1958,7 @@ pub fn collect_all_profile_sessions_with_store(
     }
 
     // Multi-core work-stealing pool for all dirty conversations across all profiles.
+    let mut dirty_batches: Vec<Vec<SessionMetrics>> = Vec::new();
     if !dirty_jobs.is_empty() {
         let num_workers = thread::available_parallelism()
             .map(|n| n.get())
@@ -1882,7 +1969,7 @@ pub fn collect_all_profile_sessions_with_store(
         let jobs_ref = &dirty_jobs;
         let dirs_ref = &profile_dirs;
 
-        let worker_results: Vec<Vec<SessionMetrics>> = thread::scope(|s| {
+        dirty_batches = thread::scope(|s| {
             let handles: Vec<_> = (0..num_workers)
                 .map(|_| {
                     s.spawn(|| {
@@ -1911,27 +1998,37 @@ pub fn collect_all_profile_sessions_with_store(
                 .map(|h| h.join().unwrap_or_default())
                 .collect()
         });
-
-        for batch in worker_results {
-            for row in batch {
-                new_sessions_map.insert(
-                    (row.profile_id.clone(), row.conversation_id.clone()),
-                    row.clone(),
-                );
-                all_sessions.push(row);
-            }
-        }
     }
 
     let fp_changed = new_profiles != store.profiles;
-    let count_changed = new_sessions_map.len() != store.sessions.len();
+    let has_stale_keys = if any_dirty {
+        true
+    } else {
+        store
+            .sessions
+            .keys()
+            .any(|(pid, _)| !fast_profile_ids.contains(pid.as_str()))
+    };
+    let prev_count = store.sessions.len();
+    if has_stale_keys {
+        store
+            .sessions
+            .retain(|k, _| fast_profile_ids.contains(k.0.as_str()) || slow_kept_keys.contains(k));
+        for batch in dirty_batches {
+            for row in batch {
+                store
+                    .sessions
+                    .insert((row.profile_id.clone(), row.conversation_id.clone()), row);
+            }
+        }
+    }
+    let count_changed = store.sessions.len() != prev_count;
     if any_dirty || fp_changed || count_changed {
         store.profiles = new_profiles;
-        store.sessions = new_sessions_map;
         save_analytics_cache_store(store, real_home);
     }
 
-    all_sessions
+    store.sessions.values().cloned().collect()
 }
 
 /// Incrementally collect zero-content `SessionMetrics` across all provided profiles in parallel.
@@ -2130,6 +2227,7 @@ pub struct PromptIssue {
 pub struct SessionDiagnostics {
     pub turn_points: Vec<TurnPoint>,
     pub cache_breaks: Vec<CacheBreakEvent>,
+    pub total_cache_breaks: usize,
     pub prompt_issues: Vec<PromptIssue>,
     pub top_failing_tools: Vec<(String, u32, u32)>,
     pub tool_errors: Vec<ToolErrorSample>,
@@ -2166,35 +2264,9 @@ impl<'de: 'a, 'a> Deserialize<'de> for OptText<'a> {
             fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
                 Ok(OptText(Some(Cow::Owned(v))))
             }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(OptText(None))
-            }
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(OptText(None))
-            }
-            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-                OptText::deserialize(d)
-            }
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(OptText(None))
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(OptText(None))
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(OptText(None))
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(OptText(None))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(OptText(None))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(OptText(None))
-            }
+            visitor_null_some!(OptText<'de>, OptText(None));
+            visitor_skip_scalars!(OptText(None));
+            visitor_skip_containers!(OptText(None));
         }
         deserializer.deserialize_any(V)
     }
@@ -2484,7 +2556,11 @@ pub fn analyze_session_diagnostics(
                         name
                     };
                     tool_calls_total = tool_calls_total.saturating_add(1);
-                    tool_stats.entry(final_name.clone()).or_insert((0, 0)).0 += 1;
+                    if let Some(entry) = tool_stats.get_mut(&final_name) {
+                        entry.0 += 1;
+                    } else {
+                        tool_stats.insert(final_name.clone(), (1, 0));
+                    }
                     pending_tools.push_back(final_name);
                 }
             }
@@ -2507,7 +2583,11 @@ pub fn analyze_session_diagnostics(
                     };
                     let is_permission_block = is_permission_block_msg(raw_msg);
                     tool_errors_total = tool_errors_total.saturating_add(1);
-                    tool_stats.entry(tool.clone()).or_insert((0, 0)).1 += 1;
+                    if let Some(entry) = tool_stats.get_mut(&tool) {
+                        entry.1 += 1;
+                    } else {
+                        tool_stats.insert(tool.clone(), (0, 1));
+                    }
                     if !is_permission_block {
                         retry_errors_total = retry_errors_total.saturating_add(1);
                         cur_error_streak = cur_error_streak.saturating_add(1);
@@ -2550,6 +2630,7 @@ pub fn analyze_session_diagnostics(
     // Sort cache breaks by biggest uncached token loss
     diag.cache_breaks
         .sort_by_key(|b| std::cmp::Reverse(b.uncached_tokens));
+    diag.total_cache_breaks = diag.cache_breaks.len();
     diag.cache_breaks.truncate(8);
 
     // Top failing tools

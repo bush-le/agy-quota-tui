@@ -20,7 +20,8 @@ use crate::models::{
 };
 use crate::profiles::locate_agy_binary;
 use crate::resets::{
-    detect_and_record_resets, load_reset_store, save_reset_store, try_load_reset_store, ResetEvent,
+    detect_and_record_resets_dirty, load_reset_store, save_reset_store, try_load_reset_store,
+    ResetEvent,
 };
 use crate::security::{
     atomic_write_json, build_isolated_command, build_isolated_models_command,
@@ -63,6 +64,20 @@ pub fn parse_iso_timestamp(iso_str: &str) -> Option<f64> {
     safe_epoch(Some(ep))
 }
 
+fn error_snapshot(profile: &ProfileSpec, now: f64, error: String) -> AccountSnapshot {
+    AccountSnapshot {
+        profile_id: profile.id.clone(),
+        label: profile.label.clone(),
+        command_hint: profile.command_hint.clone(),
+        mode: profile.mode.clone(),
+        ok: false,
+        fetched_at_epoch: now,
+        groups: Vec::new(),
+        error,
+        recent_sessions: Vec::new(),
+    }
+}
+
 /// Validate and transform `agy -p /usage --output-format json` stdout into `AccountSnapshot`.
 pub fn parse_usage_json(
     raw_stdout: &str,
@@ -80,66 +95,45 @@ pub fn parse_usage_json(
             },
             240,
         );
-        return AccountSnapshot {
-            profile_id: profile.id.clone(),
-            label: profile.label.clone(),
-            command_hint: profile.command_hint.clone(),
-            mode: profile.mode.clone(),
-            ok: false,
-            fetched_at_epoch: now,
-            groups: Vec::new(),
-            error: if err.is_empty() {
+        return error_snapshot(
+            profile,
+            now,
+            if err.is_empty() {
                 "Invalid output format".to_string()
             } else {
                 err
             },
-            recent_sessions: Vec::new(),
-        };
+        );
     };
 
     let Some(end_idx) = raw_stdout.rfind('}') else {
-        return AccountSnapshot {
-            profile_id: profile.id.clone(),
-            label: profile.label.clone(),
-            command_hint: profile.command_hint.clone(),
-            mode: profile.mode.clone(),
-            ok: false,
-            fetched_at_epoch: now,
-            groups: Vec::new(),
-            error: "Incomplete JSON output from agy CLI".to_string(),
-            recent_sessions: Vec::new(),
-        };
+        return error_snapshot(
+            profile,
+            now,
+            "Incomplete JSON output from agy CLI".to_string(),
+        );
     };
 
     if end_idx < start_idx {
-        return AccountSnapshot {
-            profile_id: profile.id.clone(),
-            label: profile.label.clone(),
-            command_hint: profile.command_hint.clone(),
-            mode: profile.mode.clone(),
-            ok: false,
-            fetched_at_epoch: now,
-            groups: Vec::new(),
-            error: "Malformed JSON slice from agy CLI".to_string(),
-            recent_sessions: Vec::new(),
-        };
+        return error_snapshot(
+            profile,
+            now,
+            "Malformed JSON slice from agy CLI".to_string(),
+        );
     }
 
     let json_slice = &raw_stdout[start_idx..=end_idx];
     let payload: Value = match serde_json::from_str(json_slice) {
         Ok(v) => v,
         Err(e) => {
-            return AccountSnapshot {
-                profile_id: profile.id.clone(),
-                label: profile.label.clone(),
-                command_hint: profile.command_hint.clone(),
-                mode: profile.mode.clone(),
-                ok: false,
-                fetched_at_epoch: now,
-                groups: Vec::new(),
-                error: format!("JSON parse error: {}", sanitize_terminal_text(&e.to_string(), 160)),
-                recent_sessions: Vec::new(),
-            };
+            return error_snapshot(
+                profile,
+                now,
+                format!(
+                    "JSON parse error: {}",
+                    sanitize_terminal_text(&e.to_string(), 160)
+                ),
+            );
         }
     };
 
@@ -153,17 +147,7 @@ pub fn parse_usage_json(
             .and_then(Value::as_str)
             .or_else(|| payload.get("response").and_then(Value::as_str))
             .unwrap_or("Query failed");
-        return AccountSnapshot {
-            profile_id: profile.id.clone(),
-            label: profile.label.clone(),
-            command_hint: profile.command_hint.clone(),
-            mode: profile.mode.clone(),
-            ok: false,
-            fetched_at_epoch: now,
-            groups: Vec::new(),
-            error: redact_sensitive_text(raw_err, 240),
-            recent_sessions: Vec::new(),
-        };
+        return error_snapshot(profile, now, redact_sensitive_text(raw_err, 240));
     }
 
     let Some(groups_raw) = payload
@@ -172,17 +156,11 @@ pub fn parse_usage_json(
         .and_then(|d| d.get("groups"))
         .and_then(Value::as_array)
     else {
-        return AccountSnapshot {
-            profile_id: profile.id.clone(),
-            label: profile.label.clone(),
-            command_hint: profile.command_hint.clone(),
-            mode: profile.mode.clone(),
-            ok: false,
-            fetched_at_epoch: now,
-            groups: Vec::new(),
-            error: "No quota groups returned by CLI".to_string(),
-            recent_sessions: Vec::new(),
-        };
+        return error_snapshot(
+            profile,
+            now,
+            "No quota groups returned by CLI".to_string(),
+        );
     };
 
     let mut groups = Vec::new();
@@ -347,36 +325,18 @@ fn query_usage_once(
         real_home,
     ) {
         Ok(pair) => pair,
-        Err(e) => {
-            return AccountSnapshot {
-                profile_id: profile.id.clone(),
-                label: profile.label.clone(),
-                command_hint: profile.command_hint.clone(),
-                mode: profile.mode.clone(),
-                ok: false,
-                fetched_at_epoch: now,
-                groups: Vec::new(),
-                error: redact_sensitive_text(&e.to_string(), 240),
-                recent_sessions: Vec::new(),
-            };
-        }
+        Err(e) => return error_snapshot(profile, now, redact_sensitive_text(&e.to_string(), 240)),
     };
 
     let (exit_status, stdout_str, stderr_str) =
         match run_bounded_subprocess(&argv, &clean_env, empty_cwd) {
             Ok(res) => res,
             Err(err_msg) => {
-                return AccountSnapshot {
-                    profile_id: profile.id.clone(),
-                    label: profile.label.clone(),
-                    command_hint: profile.command_hint.clone(),
-                    mode: profile.mode.clone(),
-                    ok: false,
-                    fetched_at_epoch: now_epoch_secs(),
-                    groups: Vec::new(),
-                    error: redact_sensitive_text(&err_msg, 240),
-                    recent_sessions: Vec::new(),
-                };
+                return error_snapshot(
+                    profile,
+                    now_epoch_secs(),
+                    redact_sensitive_text(&err_msg, 240),
+                );
             }
         };
 
@@ -388,17 +348,11 @@ fn query_usage_once(
         } else {
             format!("Exit status: {exit_status}")
         };
-        return AccountSnapshot {
-            profile_id: profile.id.clone(),
-            label: profile.label.clone(),
-            command_hint: profile.command_hint.clone(),
-            mode: profile.mode.clone(),
-            ok: false,
-            fetched_at_epoch: now_epoch_secs(),
-            groups: Vec::new(),
-            error: redact_sensitive_text(&combined, 240),
-            recent_sessions: Vec::new(),
-        };
+        return error_snapshot(
+            profile,
+            now_epoch_secs(),
+            redact_sensitive_text(&combined, 240),
+        );
     }
 
     parse_usage_json(&stdout_str, profile, Some(now_epoch_secs()))
@@ -624,8 +578,15 @@ pub fn load_profile_recent_sessions(
         .join("antigravity-cli")
         .join("conversations");
 
-    let mut sessions = Vec::new();
-    let mut ws_cache: HashMap<String, std::path::PathBuf> = HashMap::new();
+    struct RawSessionCandidate {
+        mod_ep: f64,
+        cid: String,
+        title_raw: String,
+        step_count: u32,
+        raw_ws_uris: String,
+    }
+
+    let mut candidates = Vec::new();
     reader.scan_table(rootpage, 12, false, 16_384, &mut |cols| {
         let Some(raw_cid) = cols.first().and_then(SqliteValue::as_str) else {
             return;
@@ -654,58 +615,76 @@ pub fn load_profile_recent_sessions(
             return;
         }
 
-        let conv_db_path = conv_dir.join(format!("{cid}.db"));
-        let Ok(conv_meta) = fs::symlink_metadata(&conv_db_path) else {
-            return;
-        };
-        if conv_meta.file_type().is_symlink()
-            || !conv_meta.file_type().is_file()
-            || conv_meta.uid() != uid
-        {
-            return;
-        }
-
         let Some(mod_ep) = parse_iso_timestamp(raw_mod_time) else {
             return;
         };
 
-        let chosen_title_raw = if !raw_title.trim().is_empty() {
-            raw_title.trim()
+        let title_raw = if !raw_title.trim().is_empty() {
+            raw_title.trim().to_string()
         } else {
             raw_preview
                 .lines()
                 .map(str::trim)
                 .find(|l| !l.is_empty())
                 .unwrap_or("")
+                .to_string()
         };
-        let clean_title = redact_sensitive_text(chosen_title_raw, 80);
+        let step_count = u32::try_from(step_count_i64).unwrap_or(0).min(1_000_000);
+
+        candidates.push(RawSessionCandidate {
+            mod_ep,
+            cid: cid.to_string(),
+            title_raw,
+            step_count,
+            raw_ws_uris: raw_ws_uris.to_string(),
+        });
+    });
+
+    // Sort newest-first before running filesystem stat, workspace verification, and redaction.
+    candidates.sort_by(|a, b| b.mod_ep.total_cmp(&a.mod_ep));
+
+    let mut sessions = Vec::with_capacity(max_items.min(candidates.len()));
+    let mut ws_cache: HashMap<String, std::path::PathBuf> = HashMap::new();
+    for cand in candidates {
+        if sessions.len() >= max_items {
+            break;
+        }
+        let conv_db_path = conv_dir.join(format!("{}.db", cand.cid));
+        let Ok(conv_meta) = fs::symlink_metadata(&conv_db_path) else {
+            continue;
+        };
+        if conv_meta.file_type().is_symlink()
+            || !conv_meta.file_type().is_file()
+            || conv_meta.uid() != uid
+        {
+            continue;
+        }
+
+        let clean_title = redact_sensitive_text(&cand.title_raw, 80);
         let final_title = if clean_title.is_empty() {
             "Untitled Session".to_string()
         } else {
             clean_title
         };
 
-        let ws_path = match ws_cache.get(raw_ws_uris) {
+        let ws_path = match ws_cache.get(cand.raw_ws_uris.as_str()) {
             Some(cached) => cached.clone(),
             None => {
-                let resolved = verify_safe_workspace_dir(raw_ws_uris, real_home);
-                ws_cache.insert(raw_ws_uris.to_string(), resolved.clone());
+                let resolved = verify_safe_workspace_dir(&cand.raw_ws_uris, real_home);
+                ws_cache.insert(cand.raw_ws_uris, resolved.clone());
                 resolved
             }
         };
-        let step_count = u32::try_from(step_count_i64).unwrap_or(0).min(1_000_000);
 
         sessions.push(SessionSummary {
-            conversation_id: cid.to_string(),
+            conversation_id: cand.cid,
             title: final_title,
-            step_count,
-            last_modified_epoch: mod_ep,
+            step_count: cand.step_count,
+            last_modified_epoch: cand.mod_ep,
             workspace_dir: ws_path.to_string_lossy().into_owned(),
         });
-    });
+    }
 
-    sessions.sort_by(|a, b| b.last_modified_epoch.total_cmp(&a.last_modified_epoch));
-    sessions.truncate(max_items);
     sessions
 }
 
@@ -929,20 +908,11 @@ impl QuotaCollector {
             Ok(b) => b,
             Err(e) => {
                 let now = now_epoch_secs();
+                let err = redact_sensitive_text(&e.to_string(), 240);
                 return self
                     .profiles
                     .iter()
-                    .map(|p| AccountSnapshot {
-                        profile_id: p.id.clone(),
-                        label: p.label.clone(),
-                        command_hint: p.command_hint.clone(),
-                        mode: p.mode.clone(),
-                        ok: false,
-                        fetched_at_epoch: now,
-                        groups: Vec::new(),
-                        error: redact_sensitive_text(&e.to_string(), 240),
-                        recent_sessions: Vec::new(),
-                    })
+                    .map(|p| error_snapshot(p, now, err.clone()))
                     .collect();
             }
         };
@@ -951,20 +921,11 @@ impl QuotaCollector {
             Ok(c) => c,
             Err(e) => {
                 let now = now_epoch_secs();
+                let err = redact_sensitive_text(&e.to_string(), 240);
                 return self
                     .profiles
                     .iter()
-                    .map(|p| AccountSnapshot {
-                        profile_id: p.id.clone(),
-                        label: p.label.clone(),
-                        command_hint: p.command_hint.clone(),
-                        mode: p.mode.clone(),
-                        ok: false,
-                        fetched_at_epoch: now,
-                        groups: Vec::new(),
-                        error: redact_sensitive_text(&e.to_string(), 240),
-                        recent_sessions: Vec::new(),
-                    })
+                    .map(|p| error_snapshot(p, now, err.clone()))
                     .collect();
             }
         };
@@ -996,9 +957,9 @@ impl QuotaCollector {
         if results.iter().any(|s| s.ok) {
             let now = now_epoch_secs();
             if let Ok(mut store) = try_load_reset_store(None) {
-                let before = store.clone();
-                let new_events = detect_and_record_resets(&mut store, &results, now);
-                let saved_ok = if store != before {
+                let (new_events, changed) =
+                    detect_and_record_resets_dirty(&mut store, &results, now);
+                let saved_ok = if changed {
                     save_reset_store(&store, None).is_ok()
                 } else {
                     true
