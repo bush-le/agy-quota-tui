@@ -19,6 +19,9 @@ use crate::models::{
     BucketQuota, GroupQuota, ProfileSpec, SessionSummary,
 };
 use crate::profiles::locate_agy_binary;
+use crate::resets::{
+    detect_and_record_resets, load_reset_store, save_reset_store, ResetEvent,
+};
 use crate::security::{
     atomic_write_json, build_isolated_command, build_isolated_models_command,
     build_isolated_prime_command, current_uid, get_safe_cache_dir, get_safe_empty_workspace,
@@ -807,9 +810,22 @@ pub fn compute_recommendations(snapshots: &[AccountSnapshot]) -> Vec<BestAccount
     recs
 }
 
+const MAX_PENDING_RESET_EVENTS: usize = 200;
+
+fn append_pending_reset_events(pending: &mut Vec<ResetEvent>, new_events: Vec<ResetEvent>) {
+    pending.extend(new_events);
+    pending.sort_by(|a, b| {
+        b.detected_at_epoch
+            .total_cmp(&a.detected_at_epoch)
+            .then_with(|| b.event_id.cmp(&a.event_id))
+    });
+    pending.truncate(MAX_PENDING_RESET_EVENTS);
+}
+
 struct CollectorInner {
     last_fetch: Option<Instant>,
     latest_snapshots: Vec<AccountSnapshot>,
+    pending_reset_events: Vec<ResetEvent>,
 }
 
 /// Thread-safe, debounced parallel collector with atomic `0600` caching.
@@ -827,12 +843,27 @@ impl QuotaCollector {
             inner: Mutex::new(CollectorInner {
                 last_fetch: None,
                 latest_snapshots: Vec::new(),
+                pending_reset_events: Vec::new(),
             }),
         }
     }
 
     pub fn profiles(&self) -> &[ProfileSpec] {
         &self.profiles
+    }
+
+    /// Drain newly detected reset events accumulated since the previous call.
+    pub fn drain_new_reset_events(&self) -> Vec<ResetEvent> {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        std::mem::take(&mut guard.pending_reset_events)
+    }
+
+    /// Load persisted reset events (newest-first) from disk.
+    pub fn load_reset_events(&self) -> Vec<ResetEvent> {
+        load_reset_store(None).events
     }
 
     pub fn load_cached(&self) -> Vec<AccountSnapshot> {
@@ -962,9 +993,69 @@ impl QuotaCollector {
                 .collect()
         });
 
+        if results.iter().any(|s| s.ok) {
+            let now = now_epoch_secs();
+            let mut store = load_reset_store(None);
+            let before = store.clone();
+            let new_events = detect_and_record_resets(&mut store, &results, now);
+            let saved_ok = if store != before {
+                save_reset_store(&store, None).is_ok()
+            } else {
+                true
+            };
+            if saved_ok && !new_events.is_empty() {
+                append_pending_reset_events(&mut guard.pending_reset_events, new_events);
+            }
+        }
+
         guard.latest_snapshots = results.clone();
         guard.last_fetch = Some(Instant::now());
         self.save_cache(&results);
         results
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resets::{ResetKind, RESET_EVENTS_SCHEMA_VERSION};
+
+    fn mk_ev(idx: usize, ts: f64) -> ResetEvent {
+        ResetEvent {
+            schema_version: RESET_EVENTS_SCHEMA_VERSION,
+            event_id: format!("ev-{idx:04}"),
+            kind: ResetKind::Early,
+            profile_id: "p1".to_string(),
+            label: "Main".to_string(),
+            group_name: "Gemini Models".to_string(),
+            bucket_id: "g5".to_string(),
+            window: "5h".to_string(),
+            prev_fraction: 0.2,
+            new_fraction: 0.99,
+            prev_reset_epoch: Some(ts + 5000.0),
+            new_reset_epoch: Some(ts + 18_000.0),
+            prev_fetched_at_epoch: ts - 300.0,
+            detected_at_epoch: ts,
+        }
+    }
+
+    #[test]
+    fn pending_reset_events_cap_keeps_newest_200() {
+        let mut pending = Vec::new();
+        // Simulate detect_and_record_resets returning 250 events sorted newest-first.
+        let burst: Vec<ResetEvent> = (0..250usize)
+            .rev()
+            .map(|i| mk_ev(i, 1_790_000_000.0 + i as f64))
+            .collect();
+        append_pending_reset_events(&mut pending, burst);
+        assert_eq!(pending.len(), MAX_PENDING_RESET_EVENTS);
+        assert_eq!(pending[0].event_id, "ev-0249");
+        assert_eq!(pending[MAX_PENDING_RESET_EVENTS - 1].event_id, "ev-0050");
+
+        // Appending a newer event keeps it at front and evicts the oldest (ev-0050).
+        append_pending_reset_events(&mut pending, vec![mk_ev(300, 1_790_000_300.0)]);
+        assert_eq!(pending.len(), MAX_PENDING_RESET_EVENTS);
+        assert_eq!(pending[0].event_id, "ev-0300");
+        assert_eq!(pending[MAX_PENDING_RESET_EVENTS - 1].event_id, "ev-0051");
     }
 }

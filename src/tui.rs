@@ -1,12 +1,13 @@
-//! Interactive `ratatui` + `crossterm` 3-Tab Minimalist Live TUI (`agy-top`).
+//! Interactive `ratatui` + `crossterm` 4-Tab Minimalist Live TUI (`agy-top`).
 //!
-//! Tabs (switch with `[` / `]` or `F1`-`F3`):
+//! Tabs (switch with `[` / `]` or `F1`-`F4`):
 //! 1. `Quota` — Multi-account quota cards with compact 7d telemetry/live badges + recent sessions.
 //! 2. `Analytics` — Token/cache/score KPIs, model/project/profile breakdowns, flags, and 7d trend.
 //! 3. `Sessions` — Filterable audit table (`All` / `Flagged` / `Live`) with inline split-pane inspector.
+//! 4. `Resets` — Persistent quota reset history (`Early`, `Global`, `Scheduled`, `Shift`) with detection windows.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::mpsc;
 use std::sync::{
@@ -16,7 +17,7 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chrono::Local;
+use chrono::{DateTime, Local, Utc};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
@@ -38,10 +39,15 @@ use crate::analytics::{
 };
 use crate::collector::{compute_recommendations, QuotaCollector};
 use crate::models::{
-    format_epoch_hms, now_epoch_secs, safe_fraction, AccountSnapshot, BestAccountRecommendation,
-    BucketQuota, ProfileSpec, SessionSummary,
+    format_epoch_hms, now_epoch_secs, safe_epoch, safe_fraction, AccountSnapshot,
+    BestAccountRecommendation, BucketQuota, ProfileSpec, SessionSummary,
 };
 use crate::profiles::{save_user_preferences, AppConfig, ALLOWED_THEMES};
+use crate::resets::{
+    correlate_global_resets, count_global_clusters, filter_resets, format_detection_window,
+    format_relative_ago, is_likely_auto_prime, should_alert_on_reset, BaselineKey,
+    GlobalClusterInfo, ResetEvent, ResetKind,
+};
 use crate::security::{
     copy_to_clipboard, format_resume_command_string, redact_sensitive_text,
     spawn_ptyxis_session_tab,
@@ -55,22 +61,28 @@ use crate::SessionSort;
 pub const POLL_INTERVAL_CHOICES: [u64; 3] = [120, 300, 900];
 const LIVE_RECENT_WINDOW_SECS: f64 = 900.0; // 15 minutes
 const INSPECTOR_MAX_ERRORS: usize = 5;
+const RESET_BADGE_24H_SECS: f64 = 86_400.0;
+const RESET_INLINE_48H_SECS: f64 = 2.0 * 86_400.0;
+const RESET_GAP_WARN_SECS: f64 = 900.0; // 15 minutes
+const TOAST_MAX_CHARS: usize = 72;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiTab {
     Quota,
     Analytics,
     Sessions,
+    Resets,
 }
 
 impl TuiTab {
-    pub const ALL: [TuiTab; 3] = [Self::Quota, Self::Analytics, Self::Sessions];
+    pub const ALL: [TuiTab; 4] = [Self::Quota, Self::Analytics, Self::Sessions, Self::Resets];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Quota => "Quota",
             Self::Analytics => "Analytics",
             Self::Sessions => "Sessions",
+            Self::Resets => "Resets",
         }
     }
 
@@ -78,17 +90,78 @@ impl TuiTab {
         match self {
             Self::Quota => Self::Analytics,
             Self::Analytics => Self::Sessions,
-            Self::Sessions => Self::Quota,
+            Self::Sessions => Self::Resets,
+            Self::Resets => Self::Quota,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::Quota => Self::Sessions,
+            Self::Quota => Self::Resets,
             Self::Analytics => Self::Quota,
             Self::Sessions => Self::Analytics,
+            Self::Resets => Self::Sessions,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    ResetScheduled,
+    ResetEarly,
+    ResetGlobal,
+}
+
+impl ToastKind {
+    pub fn default_ttl(self) -> Duration {
+        match self {
+            Self::Info => Duration::from_secs(3),
+            Self::ResetScheduled => Duration::from_secs(6),
+            Self::ResetEarly => Duration::from_secs(8),
+            Self::ResetGlobal => Duration::from_secs(8),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastMessage {
+    pub text: String,
+    pub created_at: Instant,
+    pub ttl: Duration,
+    pub kind: ToastKind,
+}
+
+impl ToastMessage {
+    pub fn new(text: impl Into<String>, kind: ToastKind) -> Self {
+        Self {
+            text: text.into(),
+            created_at: Instant::now(),
+            ttl: kind.default_ttl(),
+            kind,
+        }
+    }
+
+    pub fn info(text: impl Into<String>) -> Self {
+        Self::new(text, ToastKind::Info)
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.created_at.elapsed() >= self.ttl
+    }
+
+    pub fn is_alert(&self) -> bool {
+        matches!(self.kind, ToastKind::ResetEarly | ToastKind::ResetGlobal)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResetKpis {
+    pub total: usize,
+    pub early: usize,
+    pub scheduled: usize,
+    pub shift: usize,
+    pub global_clusters: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,7 +320,7 @@ pub struct DashboardState {
     pub is_syncing: bool,
     pub last_sync_epoch: f64,
     pub next_poll_epoch: f64,
-    pub toast: Option<(String, Instant)>,
+    pub toast: Option<ToastMessage>,
     pub expired_triggered: BTreeSet<(String, String, i64)>,
     pub selected_profile_idx: usize,
     pub selected_session_idx: BTreeMap<String, usize>,
@@ -272,6 +345,11 @@ pub struct DashboardState {
     pub inspector_scroll: u16,
     pub inspector_expanded: bool,
 
+    // Persistent quota reset detection state
+    pub reset_events: Vec<ResetEvent>,
+    pub resets_early_only: bool,
+    pub resets_selected_idx: usize,
+
     // Memoized derived views (recomputed only on data/filter change, never per frame)
     pub cached_recommendations: Vec<BestAccountRecommendation>,
     pub cached_top_profile_ids: BTreeSet<String>,
@@ -279,6 +357,15 @@ pub struct DashboardState {
     pub cached_overview: AnalyticsOverview,
     pub cached_audit_indices: Vec<usize>,
     pub cached_live_count: usize,
+    pub cached_global_clusters: BTreeMap<String, GlobalClusterInfo>,
+    pub cached_reset_indices: Vec<usize>,
+    pub cached_reset_kpis: ResetKpis,
+    pub cached_early_24h_count: usize,
+    pub cached_early_24h_global: Option<GlobalClusterInfo>,
+    pub cached_bucket_resets_48h: BTreeMap<BaselineKey, ResetEvent>,
+    pub cached_bucket_sched_wk_48h: BTreeMap<BaselineKey, ResetEvent>,
+    pub cached_profile_early_24h: BTreeMap<String, Option<GlobalClusterInfo>>,
+    last_reset_cache_min: i64,
 }
 
 impl DashboardState {
@@ -321,15 +408,192 @@ impl DashboardState {
             diag_cache_order: VecDeque::new(),
             inspector_scroll: 0,
             inspector_expanded: false,
+            reset_events: Vec::new(),
+            resets_early_only: false,
+            resets_selected_idx: 0,
             cached_recommendations: Vec::new(),
             cached_top_profile_ids: BTreeSet::new(),
             cached_profile_7d_badges: BTreeMap::new(),
             cached_overview: compute_overview(&[], TimeWindow::D7),
             cached_audit_indices: Vec::new(),
             cached_live_count: 0,
+            cached_global_clusters: BTreeMap::new(),
+            cached_reset_indices: Vec::new(),
+            cached_reset_kpis: ResetKpis::default(),
+            cached_early_24h_count: 0,
+            cached_early_24h_global: None,
+            cached_bucket_resets_48h: BTreeMap::new(),
+            cached_bucket_sched_wk_48h: BTreeMap::new(),
+            cached_profile_early_24h: BTreeMap::new(),
+            last_reset_cache_min: (now.max(0.0) / 60.0) as i64,
         };
         state.recompute_quota_views();
         state
+    }
+
+    pub fn set_info_toast(&mut self, text: impl Into<String>) {
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.is_alert() && !t.is_expired())
+        {
+            return;
+        }
+        self.toast = Some(ToastMessage::info(text));
+    }
+
+    pub fn update_reset_events(&mut self, events: Vec<ResetEvent>) {
+        self.update_reset_events_at(events, now_epoch_secs());
+    }
+
+    pub fn update_reset_events_at(&mut self, events: Vec<ResetEvent>, now_epoch: f64) {
+        self.reset_events = events;
+        self.recompute_reset_caches(now_epoch);
+    }
+
+    /// Recompute memoized reset views if the wall-clock minute has rolled over
+    /// so relative ages and 24h/48h badges stay honest in long-running sessions.
+    pub fn refresh_reset_caches_if_stale(&mut self, now_epoch: f64) -> bool {
+        let now_min = (now_epoch.max(0.0) / 60.0) as i64;
+        if now_min != self.last_reset_cache_min {
+            self.recompute_reset_caches(now_epoch);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Recompute all memoized reset caches (correlations, filtered list, KPIs, 24h/48h cues).
+    pub fn recompute_reset_caches(&mut self, now_epoch: f64) {
+        self.last_reset_cache_min = (now_epoch.max(0.0) / 60.0) as i64;
+        self.cached_global_clusters =
+            correlate_global_resets(&self.reset_events, self.profiles.len());
+
+        // Map event_id -> index so we reuse `resets::filter_resets` directly without raw pointers.
+        let idx_by_id: BTreeMap<&str, usize> = self
+            .reset_events
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.event_id.as_str(), i))
+            .collect();
+        let filtered = filter_resets(
+            &self.reset_events,
+            self.analytics_window,
+            self.analytics_profile_filter.as_deref(),
+            self.resets_early_only,
+            now_epoch,
+        );
+        let mut indices = Vec::with_capacity(filtered.len());
+        let mut kpis = ResetKpis {
+            total: filtered.len(),
+            ..ResetKpis::default()
+        };
+        for ev in &filtered {
+            if let Some(&idx) = idx_by_id.get(ev.event_id.as_str()) {
+                indices.push(idx);
+            }
+            match ev.kind {
+                ResetKind::Early => kpis.early += 1,
+                ResetKind::Scheduled => kpis.scheduled += 1,
+                ResetKind::Shift => kpis.shift += 1,
+            }
+        }
+        kpis.global_clusters = count_global_clusters(&filtered, &self.cached_global_clusters);
+        self.cached_reset_indices = indices;
+        self.cached_reset_kpis = kpis;
+
+        if !self.cached_reset_indices.is_empty() {
+            self.resets_selected_idx = self
+                .resets_selected_idx
+                .min(self.cached_reset_indices.len() - 1);
+        } else {
+            self.resets_selected_idx = 0;
+        }
+
+        // Unfiltered 24h badges & 48h inline bucket cues across all reset events.
+        let mut early_24h_count = 0usize;
+        let mut early_24h_global: Option<GlobalClusterInfo> = None;
+        let mut profile_early_24h: BTreeMap<String, Option<GlobalClusterInfo>> = BTreeMap::new();
+        let mut bucket_early_48h: BTreeMap<BaselineKey, ResetEvent> = BTreeMap::new();
+        let mut bucket_sched_wk_48h: BTreeMap<BaselineKey, ResetEvent> = BTreeMap::new();
+
+        for ev in &self.reset_events {
+            let age_secs = now_epoch - ev.detected_at_epoch;
+            let key = (
+                ev.profile_id.clone(),
+                ev.group_name.clone(),
+                ev.bucket_id.clone(),
+            );
+            match ev.kind {
+                ResetKind::Early => {
+                    if age_secs <= RESET_BADGE_24H_SECS {
+                        early_24h_count += 1;
+                        let cl = self.cached_global_clusters.get(&ev.event_id).copied();
+                        if let Some(info) = cl {
+                            early_24h_global = match early_24h_global {
+                                Some(cur)
+                                    if (cur.distinct_profiles, cur.total_profiles)
+                                        >= (info.distinct_profiles, info.total_profiles) =>
+                                {
+                                    Some(cur)
+                                }
+                                _ => Some(info),
+                            };
+                        }
+                        profile_early_24h
+                            .entry(ev.profile_id.clone())
+                            .and_modify(|existing| {
+                                if let Some(info) = cl {
+                                    let replace = match existing {
+                                        Some(cur) => {
+                                            (info.distinct_profiles, info.total_profiles)
+                                                > (cur.distinct_profiles, cur.total_profiles)
+                                        }
+                                        None => true,
+                                    };
+                                    if replace {
+                                        *existing = Some(info);
+                                    }
+                                }
+                            })
+                            .or_insert(cl);
+                    }
+                    if age_secs <= RESET_INLINE_48H_SECS {
+                        insert_newest_event(&mut bucket_early_48h, key, ev);
+                    }
+                }
+                ResetKind::Scheduled => {
+                    if ev.window.eq_ignore_ascii_case("weekly") && age_secs <= RESET_INLINE_48H_SECS
+                    {
+                        insert_newest_event(&mut bucket_sched_wk_48h, key, ev);
+                    }
+                }
+                ResetKind::Shift => {}
+            }
+        }
+
+        self.cached_early_24h_count = early_24h_count;
+        self.cached_early_24h_global = early_24h_global;
+        self.cached_profile_early_24h = profile_early_24h;
+        self.cached_bucket_resets_48h = bucket_early_48h;
+        self.cached_bucket_sched_wk_48h = bucket_sched_wk_48h;
+    }
+
+    pub fn cycle_resets_early_only(&mut self) {
+        self.resets_early_only = !self.resets_early_only;
+        self.resets_selected_idx = 0;
+        self.recompute_reset_caches(now_epoch_secs());
+        let label = if self.resets_early_only {
+            "Early Only"
+        } else {
+            "All"
+        };
+        self.set_info_toast(format!("Resets filter: {label}"));
+    }
+
+    pub fn selected_reset_event(&self) -> Option<&ResetEvent> {
+        let idx = self.cached_reset_indices.get(self.resets_selected_idx)?;
+        self.reset_events.get(*idx)
     }
 
     pub fn recompute_quota_views(&mut self) {
@@ -519,13 +783,13 @@ impl DashboardState {
             TimeWindow::D30 => TimeWindow::All,
             TimeWindow::All => TimeWindow::H24,
         };
+        let now = now_epoch_secs();
         self.sessions_selected_idx = 0;
+        self.resets_selected_idx = 0;
         self.reset_inspector();
-        self.recompute_derived_views(now_epoch_secs());
-        self.toast = Some((
-            format!("Window: {}", self.analytics_window.as_str()),
-            Instant::now(),
-        ));
+        self.recompute_derived_views(now);
+        self.recompute_reset_caches(now);
+        self.set_info_toast(format!("Window: {}", self.analytics_window.as_str()));
     }
 
     pub fn cycle_analytics_profile_filter(&mut self) {
@@ -542,14 +806,17 @@ impl DashboardState {
                 }
             }
         };
+        let now = now_epoch_secs();
         self.sessions_selected_idx = 0;
+        self.resets_selected_idx = 0;
         self.reset_inspector();
-        self.recompute_derived_views(now_epoch_secs());
+        self.recompute_derived_views(now);
+        self.recompute_reset_caches(now);
         let label = self
             .analytics_profile_filter
             .as_deref()
             .unwrap_or("All Profiles");
-        self.toast = Some((format!("Profile filter: {label}"), Instant::now()));
+        self.set_info_toast(format!("Profile filter: {label}"));
     }
 
     pub fn cycle_sessions_filter(&mut self) {
@@ -557,10 +824,7 @@ impl DashboardState {
         self.sessions_selected_idx = 0;
         self.reset_inspector();
         self.recompute_derived_views(now_epoch_secs());
-        self.toast = Some((
-            format!("Sessions filter: {}", self.sessions_filter.label()),
-            Instant::now(),
-        ));
+        self.set_info_toast(format!("Sessions filter: {}", self.sessions_filter.label()));
     }
 
     pub fn cycle_sessions_sort(&mut self) {
@@ -743,7 +1007,7 @@ impl DashboardState {
         } else {
             "All Limits (5h + Weekly)"
         };
-        self.toast = Some((label.to_string(), Instant::now()));
+        self.set_info_toast(label);
     }
 
     pub fn cycle_interval(&mut self) {
@@ -755,10 +1019,7 @@ impl DashboardState {
         let next = POLL_INTERVAL_CHOICES[(idx + 1) % POLL_INTERVAL_CHOICES.len()];
         self.config.poll_interval = next;
         self.next_poll_epoch = now_epoch_secs() + next as f64;
-        self.toast = Some((
-            format!("Auto-refresh interval: {}m", next / 60),
-            Instant::now(),
-        ));
+        self.set_info_toast(format!("Auto-refresh interval: {}m", next / 60));
     }
 
     pub fn cycle_theme(&mut self) {
@@ -766,7 +1027,7 @@ impl DashboardState {
         let idx = ALLOWED_THEMES.iter().position(|&t| t == cur).unwrap_or(0);
         let next = ALLOWED_THEMES[(idx + 1) % ALLOWED_THEMES.len()];
         self.config.theme = next.to_string();
-        self.toast = Some((format!("Theme: {next}"), Instant::now()));
+        self.set_info_toast(format!("Theme: {next}"));
     }
 }
 
@@ -805,24 +1066,606 @@ fn build_bar_spans(frac: f64, width: usize, pal: &ThemePalette) -> Vec<Span<'sta
     ]
 }
 
-fn build_reset_line(bucket: &BucketQuota, now_epoch: f64, pal: &ThemePalette) -> Line<'static> {
+fn insert_newest_event(
+    map: &mut BTreeMap<BaselineKey, ResetEvent>,
+    key: BaselineKey,
+    ev: &ResetEvent,
+) {
+    let replace = match map.get(&key) {
+        Some(existing) => {
+            (ev.detected_at_epoch, ev.event_id.as_str())
+                > (existing.detected_at_epoch, existing.event_id.as_str())
+        }
+        None => true,
+    };
+    if replace {
+        map.insert(key, ev.clone());
+    }
+}
+
+fn short_group_toast(group_name: &str) -> &str {
+    let lower = group_name.trim().to_ascii_lowercase();
+    if lower.contains("argon") {
+        "Argon"
+    } else if lower.contains("gemini") {
+        "Gemini"
+    } else if lower.contains("claude") || lower.contains("gpt") {
+        "Claude & GPT"
+    } else {
+        group_name.trim()
+    }
+}
+
+fn short_group_list(group_name: &str, max_chars: usize) -> String {
+    let lower = group_name.trim().to_ascii_lowercase();
+    let label = if max_chars <= 11 {
+        if lower.contains("argon") {
+            "Argon"
+        } else if lower.contains("gemini") {
+            "Gemini"
+        } else if lower.contains("claude") || lower.contains("gpt") {
+            "Claude"
+        } else {
+            group_name.trim()
+        }
+    } else if max_chars <= 13 {
+        if lower.contains("argon") {
+            "Gemini 4 Arg"
+        } else if lower.contains("gemini") {
+            "Gemini"
+        } else if lower.contains("claude") || lower.contains("gpt") {
+            "Claude & GPT"
+        } else {
+            group_name.trim()
+        }
+    } else if lower.contains("argon") {
+        "Gemini 4 Argon"
+    } else if lower.contains("gemini") {
+        "Gemini Models"
+    } else if lower.contains("claude") || lower.contains("gpt") {
+        "Claude & GPT"
+    } else {
+        group_name.trim()
+    };
+    truncate_chars(label, max_chars)
+}
+
+fn short_window_tag(window: &str) -> String {
+    let w = window.trim().to_ascii_lowercase();
+    if w == "5h" {
+        "5h".to_string()
+    } else if w == "weekly" {
+        "wk".to_string()
+    } else {
+        truncate_chars(&w, 4)
+    }
+}
+
+fn format_bucket_compact(group_name: &str, window: &str, max_chars: usize) -> String {
+    let wtag = short_window_tag(window);
+    let suffix = format!(" ({wtag})");
+    let group_budget = max_chars.saturating_sub(suffix.chars().count()).max(3);
+    let g = short_group_list(group_name, group_budget);
+    truncate_chars(&format!("{g}{suffix}"), max_chars)
+}
+
+fn format_pct_change(ev: &ResetEvent) -> String {
+    let prev = (safe_fraction(ev.prev_fraction) * 100.0).round() as i32;
+    let next = (safe_fraction(ev.new_fraction) * 100.0).round() as i32;
+    format!("{prev}%→{next}%")
+}
+
+fn format_gap_compact(prev_epoch: f64, detected_epoch: f64) -> (String, bool) {
+    let gap_secs = (detected_epoch - prev_epoch).max(0.0);
+    let is_warn = gap_secs > RESET_GAP_WARN_SECS;
+    let total = gap_secs as i64;
+    let text = if total < 60 {
+        "<1m".to_string()
+    } else if total < 3_600 {
+        format!("{}m", total / 60)
+    } else if total < 86_400 {
+        let h = total / 3_600;
+        let m = (total % 3_600) / 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h{m:02}m")
+        }
+    } else {
+        let d = total / 86_400;
+        let h = (total % 86_400) / 3_600;
+        if h == 0 {
+            format!("{d}d")
+        } else {
+            format!("{d}d{h:02}h")
+        }
+    };
+    (text, is_warn)
+}
+
+fn format_duration_compact(secs: f64) -> String {
+    let total = secs.abs().round() as i64;
+    if total < 60 {
+        "<1m".to_string()
+    } else if total < 3_600 {
+        format!("{}m", total / 60)
+    } else if total < 86_400 {
+        let h = total / 3_600;
+        let m = (total % 3_600) / 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h{m:02}m")
+        }
+    } else {
+        let d = total / 86_400;
+        let h = (total % 86_400) / 3_600;
+        if h == 0 {
+            format!("{d}d")
+        } else {
+            format!("{d}d{h:02}h")
+        }
+    }
+}
+
+fn format_local_epoch_dm_hm(epoch: Option<f64>) -> String {
+    let Some(ep) = safe_epoch(epoch).filter(|&t| t > 0.0) else {
+        return "—".to_string();
+    };
+    let Some(dt_utc) = DateTime::<Utc>::from_timestamp(ep.trunc() as i64, 0) else {
+        return "—".to_string();
+    };
+    dt_utc
+        .with_timezone(&Local)
+        .format("%d/%m %H:%M")
+        .to_string()
+}
+
+fn format_countdown_no_minutes(bucket: &BucketQuota, now_epoch: f64) -> String {
+    let Some(secs) = bucket.seconds_until_reset(now_epoch) else {
+        return "—".to_string();
+    };
+    let total = secs as i64;
+    if total <= 0 {
+        return "Resetting...".to_string();
+    }
+    let days = total / 86_400;
+    let hours = (total % 86_400) / 3_600;
+    let mins = (total % 3_600) / 60;
+    if days > 0 {
+        format!("{days}d {hours:02}h")
+    } else if hours > 0 {
+        format!("{hours}h {mins:02}m")
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else {
+        "<1m".to_string()
+    }
+}
+
+fn build_reset_burst_alert(
+    new_events: &[ResetEvent],
+    global_clusters: &BTreeMap<String, GlobalClusterInfo>,
+    total_profiles: usize,
+) -> Option<ToastMessage> {
+    let notifiable: Vec<&ResetEvent> = new_events
+        .iter()
+        .filter(|e| should_alert_on_reset(e))
+        .collect();
+    if notifiable.is_empty() {
+        return None;
+    }
+
+    let mut max_global: Option<GlobalClusterInfo> = None;
+    let mut has_early = false;
+    for ev in &notifiable {
+        if ev.kind == ResetKind::Early {
+            has_early = true;
+        }
+        if let Some(&info) = global_clusters.get(&ev.event_id) {
+            max_global = match max_global {
+                Some(cur)
+                    if (cur.distinct_profiles, cur.total_profiles)
+                        >= (info.distinct_profiles, info.total_profiles) =>
+                {
+                    Some(cur)
+                }
+                _ => Some(info),
+            };
+        }
+    }
+
+    if notifiable.len() == 1 {
+        let ev = notifiable[0];
+        let gshort = short_group_toast(&ev.group_name);
+        let wtag = short_window_tag(&ev.window);
+        let chg = format_pct_change(ev);
+        if let Some(g) = global_clusters.get(&ev.event_id) {
+            let body = format!(
+                "{} · {} ({}) {} ({}/{} profiles)",
+                ev.label, gshort, wtag, chg, g.distinct_profiles, g.total_profiles
+            );
+            let text = truncate_chars(&format!("[ GLOBAL RESET ] {body}"), TOAST_MAX_CHARS);
+            return Some(ToastMessage::new(text, ToastKind::ResetGlobal));
+        }
+        if ev.kind == ResetKind::Early {
+            let early_suffix = match ev.prev_reset_epoch {
+                Some(rep) if rep > ev.detected_at_epoch => {
+                    format!(" ({} early)", format_relative_ago(ev.detected_at_epoch, rep))
+                }
+                _ => String::new(),
+            };
+            let body = format!(
+                "{} · {} ({}) {}{}",
+                ev.label, gshort, wtag, chg, early_suffix
+            );
+            let text = truncate_chars(&format!("[ EARLY RESET ] {body}"), TOAST_MAX_CHARS);
+            return Some(ToastMessage::new(text, ToastKind::ResetEarly));
+        }
+        let body = format!("{} · {} {}", ev.label, gshort, chg);
+        let text = truncate_chars(&format!("Weekly reset: {body}"), TOAST_MAX_CHARS);
+        return Some(ToastMessage::new(text, ToastKind::ResetScheduled));
+    }
+
+    // Multi-event burst aggregation (capped <= 72 chars, never comma-joining sentences).
+    let count = notifiable.len();
+    let early_count = notifiable
+        .iter()
+        .filter(|e| e.kind == ResetKind::Early)
+        .count();
+    let sched_wk_count = count.saturating_sub(early_count);
+    let distinct_profiles: BTreeSet<&str> =
+        notifiable.iter().map(|e| e.profile_id.as_str()).collect();
+    let m = distinct_profiles.len();
+
+    if let Some(g) = max_global {
+        let k = g.distinct_profiles;
+        let n = g.total_profiles.max(total_profiles).max(k);
+        let raw = if sched_wk_count > 0 {
+            format!("GLOBAL ({k}/{n}): {early_count} early, {sched_wk_count} wk — F4 Resets")
+        } else {
+            format!("GLOBAL ({k}/{n}): {count} buckets reset ({k} profiles) — F4 Resets")
+        };
+        let text = truncate_chars(&raw, TOAST_MAX_CHARS);
+        return Some(ToastMessage::new(text, ToastKind::ResetGlobal));
+    }
+
+    if has_early {
+        let text = if sched_wk_count > 0 {
+            if m == 1 {
+                let label = &notifiable[0].label;
+                truncate_chars(
+                    &format!("EARLY + wk: {early_count} early, {sched_wk_count} wk on {label} — F4 Resets"),
+                    TOAST_MAX_CHARS,
+                )
+            } else {
+                truncate_chars(
+                    &format!(
+                        "EARLY + wk: {early_count} early, {sched_wk_count} wk ({m} profiles) — F4 Resets"
+                    ),
+                    TOAST_MAX_CHARS,
+                )
+            }
+        } else if m == 1 {
+            let label = &notifiable[0].label;
+            let mut groups: Vec<&str> = Vec::new();
+            for ev in &notifiable {
+                let g = short_group_toast(&ev.group_name);
+                if !groups.contains(&g) {
+                    groups.push(g);
+                }
+            }
+            let with_groups = format!(
+                "EARLY: {count} buckets reset on {label} ({})",
+                groups.join(", ")
+            );
+            if with_groups.chars().count() <= TOAST_MAX_CHARS {
+                with_groups
+            } else {
+                truncate_chars(
+                    &format!("EARLY: {count} buckets reset on {label} — F4 Resets"),
+                    TOAST_MAX_CHARS,
+                )
+            }
+        } else {
+            truncate_chars(
+                &format!("EARLY: {count} buckets reset across {m} profiles — F4 Resets"),
+                TOAST_MAX_CHARS,
+            )
+        };
+        return Some(ToastMessage::new(text, ToastKind::ResetEarly));
+    }
+
+    let text = if m == 1 {
+        let label = &notifiable[0].label;
+        truncate_chars(
+            &format!("Weekly reset: {count} buckets on {label} — F4 Resets"),
+            TOAST_MAX_CHARS,
+        )
+    } else {
+        truncate_chars(
+            &format!("Weekly reset: {count} buckets across {m} profiles — F4 Resets"),
+            TOAST_MAX_CHARS,
+        )
+    };
+    Some(ToastMessage::new(text, ToastKind::ResetScheduled))
+}
+
+fn spans_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(|s| s.content.chars().count()).sum()
+}
+
+fn build_toast_spans(toast: &ToastMessage, pal: &ThemePalette) -> Vec<Span<'static>> {
+    match toast.kind {
+        ToastKind::ResetGlobal => {
+            if let Some(rest) = toast.text.strip_prefix("[ GLOBAL RESET ]") {
+                let body = rest.trim_start();
+                vec![
+                    Span::styled(
+                        " GLOBAL RESET ",
+                        Style::default()
+                            .fg(pal.bg)
+                            .bg(pal.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" {body}"),
+                        Style::default().fg(pal.fg).add_modifier(Modifier::BOLD),
+                    ),
+                ]
+            } else if let Some((prefix, rest)) = toast.text.split_once(':') {
+                let body = rest.trim_start();
+                vec![
+                    Span::styled(
+                        format!(" {} ", prefix.trim()),
+                        Style::default()
+                            .fg(pal.bg)
+                            .bg(pal.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" {body}"),
+                        Style::default().fg(pal.fg).add_modifier(Modifier::BOLD),
+                    ),
+                ]
+            } else {
+                vec![Span::styled(
+                    toast.text.clone(),
+                    Style::default()
+                        .fg(pal.bg)
+                        .bg(pal.accent)
+                        .add_modifier(Modifier::BOLD),
+                )]
+            }
+        }
+        ToastKind::ResetEarly => {
+            if let Some(rest) = toast.text.strip_prefix("[ EARLY RESET ]") {
+                let body = rest.trim_start();
+                vec![
+                    Span::styled(
+                        " EARLY RESET ",
+                        Style::default()
+                            .fg(pal.bg)
+                            .bg(pal.purple)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" {body}"),
+                        Style::default().fg(pal.fg).add_modifier(Modifier::BOLD),
+                    ),
+                ]
+            } else if let Some(rest) = toast.text.strip_prefix("EARLY + wk:") {
+                let body = rest.trim_start();
+                vec![
+                    Span::styled(
+                        " EARLY + wk ",
+                        Style::default()
+                            .fg(pal.bg)
+                            .bg(pal.purple)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" {body}"),
+                        Style::default().fg(pal.fg).add_modifier(Modifier::BOLD),
+                    ),
+                ]
+            } else if let Some(rest) = toast.text.strip_prefix("EARLY:") {
+                let body = rest.trim_start();
+                vec![
+                    Span::styled(
+                        " EARLY ",
+                        Style::default()
+                            .fg(pal.bg)
+                            .bg(pal.purple)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" {body}"),
+                        Style::default().fg(pal.fg).add_modifier(Modifier::BOLD),
+                    ),
+                ]
+            } else {
+                vec![Span::styled(
+                    toast.text.clone(),
+                    Style::default()
+                        .fg(pal.bg)
+                        .bg(pal.purple)
+                        .add_modifier(Modifier::BOLD),
+                )]
+            }
+        }
+        ToastKind::ResetScheduled => vec![Span::styled(
+            toast.text.clone(),
+            Style::default().fg(pal.ok).add_modifier(Modifier::BOLD),
+        )],
+        ToastKind::Info => vec![Span::styled(
+            toast.text.clone(),
+            Style::default().fg(pal.best).add_modifier(Modifier::BOLD),
+        )],
+    }
+}
+
+fn build_reset_line(
+    bucket: &BucketQuota,
+    now_epoch: f64,
+    inner_w: usize,
+    early_ev: Option<&ResetEvent>,
+    is_global: bool,
+    sched_wk_ev: Option<&ResetEvent>,
+    pal: &ThemePalette,
+) -> Line<'static> {
     if bucket.window == "5h" && bucket.is_full() {
-        return Line::from(vec![
+        let mut spans = vec![
             Span::raw("    "),
             Span::styled("Ready (5h)", Style::default().fg(pal.best)),
-        ]);
+        ];
+        if let Some(ev) = early_ev {
+            let ago = format_relative_ago(ev.detected_at_epoch, now_epoch);
+            let (tag, col) = if is_global {
+                ("GLOBAL", pal.accent)
+            } else {
+                ("EARLY", pal.purple)
+            };
+            let short_tag = if is_global { "G" } else { "E" };
+            let cue = if inner_w >= 58 {
+                format!(" · Reset {ago} ago ({tag})")
+            } else if inner_w >= 34 {
+                format!(" · {tag} {ago}")
+            } else {
+                format!(" · {short_tag}:{ago}")
+            };
+            if 14 + cue.chars().count() <= inner_w {
+                spans.push(Span::styled(
+                    cue,
+                    Style::default().fg(col).add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                let fallback = format!(" · {short_tag}:{ago}");
+                if 14 + fallback.chars().count() <= inner_w {
+                    spans.push(Span::styled(
+                        fallback,
+                        Style::default().fg(col).add_modifier(Modifier::BOLD),
+                    ));
+                }
+            }
+        }
+        return Line::from(spans);
     }
-    let cd = bucket.format_countdown(now_epoch, false);
+
+    let raw_cd = bucket.format_countdown(now_epoch, false);
+    let cd = if raw_cd == "Resetting..." && inner_w < 34 {
+        "Due".to_string()
+    } else {
+        raw_cd
+    };
+    let raw_cd_short = format_countdown_no_minutes(bucket, now_epoch);
+    let cd_short = if raw_cd_short == "Resetting..." && inner_w < 34 {
+        "Due".to_string()
+    } else {
+        raw_cd_short
+    };
     let local = bucket.format_local_reset();
+    let local_part = if local.is_empty() {
+        String::new()
+    } else {
+        format!(" ({local})")
+    };
+
+    if let Some(ev) = early_ev {
+        let ago = format_relative_ago(ev.detected_at_epoch, now_epoch);
+        let (tag, col) = if is_global {
+            ("GLOBAL", pal.accent)
+        } else {
+            ("EARLY", pal.purple)
+        };
+        let short_tag = if is_global { "G" } else { "E" };
+
+        let (base_text, show_local, cue) = if inner_w >= 58 {
+            let long_cue = format!(" · Reset {ago} ago ({tag})");
+            let full_len =
+                11 + cd.chars().count() + local_part.chars().count() + long_cue.chars().count();
+            if full_len <= inner_w {
+                (format!("Reset: {cd}"), !local_part.is_empty(), long_cue)
+            } else {
+                (format!("Reset: {cd}"), false, long_cue)
+            }
+        } else if inner_w >= 46 {
+            let med_cue = format!(" · {tag} {ago}");
+            let with_local =
+                11 + cd_short.chars().count() + local_part.chars().count() + med_cue.chars().count();
+            if !local_part.is_empty() && with_local <= inner_w {
+                (format!("Reset: {cd_short}"), true, med_cue)
+            } else {
+                (format!("Reset: {cd}"), false, med_cue)
+            }
+        } else if inner_w >= 34 {
+            let med_cue = format!(" · {tag} {ago}");
+            if 11 + cd.chars().count() + med_cue.chars().count() <= inner_w {
+                (format!("Reset: {cd}"), false, med_cue)
+            } else {
+                (format!("Reset: {cd}"), false, format!(" · {short_tag}:{ago}"))
+            }
+        } else {
+            let tiny_cue = format!(" · {short_tag}:{ago}");
+            if 11 + cd.chars().count() + tiny_cue.chars().count() <= inner_w {
+                (format!("Reset: {cd}"), false, tiny_cue)
+            } else if 11 + cd_short.chars().count() + tiny_cue.chars().count() <= inner_w {
+                (format!("Reset: {cd_short}"), false, tiny_cue)
+            } else {
+                (
+                    format!("Reset: {cd_short}"),
+                    false,
+                    truncate_chars(&tiny_cue, inner_w.saturating_sub(11 + cd_short.chars().count())),
+                )
+            }
+        };
+
+        let mut spans = vec![
+            Span::raw("    "),
+            Span::styled(base_text, Style::default().fg(pal.cyan)),
+        ];
+        if show_local {
+            spans.push(Span::styled(local_part, Style::default().fg(pal.muted)));
+        }
+        if !cue.is_empty() {
+            spans.push(Span::styled(
+                cue,
+                Style::default().fg(col).add_modifier(Modifier::BOLD),
+            ));
+        }
+        return Line::from(spans);
+    }
+
     let mut spans = vec![
         Span::raw("    "),
         Span::styled(format!("Reset: {cd}"), Style::default().fg(pal.cyan)),
     ];
-    if !local.is_empty() {
-        spans.push(Span::styled(
-            format!(" ({local})"),
-            Style::default().fg(pal.muted),
-        ));
+    if let Some(ev) = sched_wk_ev.filter(|_| inner_w >= 58) {
+        let ago = format_relative_ago(ev.detected_at_epoch, now_epoch);
+        let cue = format!(" · Reset {ago} ago");
+        let with_local =
+            11 + cd.chars().count() + local_part.chars().count() + cue.chars().count();
+        if !local_part.is_empty() && with_local <= inner_w {
+            spans.push(Span::styled(local_part, Style::default().fg(pal.muted)));
+            spans.push(Span::styled(cue, Style::default().fg(pal.muted)));
+        } else {
+            if !local_part.is_empty()
+                && 11 + cd.chars().count() + local_part.chars().count() <= inner_w
+            {
+                spans.push(Span::styled(local_part, Style::default().fg(pal.muted)));
+            }
+            if 11 + cd.chars().count() + cue.chars().count() <= inner_w {
+                spans.push(Span::styled(cue, Style::default().fg(pal.muted)));
+            }
+        }
+        return Line::from(spans);
+    }
+
+    if !local_part.is_empty()
+        && inner_w >= 36
+        && 11 + cd.chars().count() + local_part.chars().count() <= inner_w
+    {
+        spans.push(Span::styled(local_part, Style::default().fg(pal.muted)));
     }
     Line::from(spans)
 }
@@ -866,6 +1709,10 @@ fn render_account_card(
     prof: &ProfileSpec,
     snap_opt: Option<&AccountSnapshot>,
     telemetry_badge: Option<&(String, bool)>,
+    early_24h_badge: Option<&Option<GlobalClusterInfo>>,
+    global_clusters: &BTreeMap<String, GlobalClusterInfo>,
+    bucket_resets_48h: &BTreeMap<BaselineKey, ResetEvent>,
+    bucket_sched_wk_48h: &BTreeMap<BaselineKey, ResetEvent>,
     now_epoch: f64,
     only_5h: bool,
     is_best: bool,
@@ -920,20 +1767,55 @@ fn render_account_card(
         base_border_color
     };
 
-    let title_line = Line::from(vec![
+    let effective_sync_mark = if early_24h_badge.is_some() && area.width < 48 {
+        ""
+    } else {
+        sync_mark
+    };
+    let badge_part = format!("{badge}{effective_sync_mark} ");
+    let early_pill = early_24h_badge.map(|maybe_global| {
+        if maybe_global.is_some() {
+            (" GLOBAL ", pal.accent)
+        } else {
+            (" EARLY ", pal.purple)
+        }
+    });
+    let early_reserved = early_pill.map_or(0, |(txt, _)| txt.chars().count() + 1);
+    let prefix_str = format!(" {focus_prefix}[{idx}] ");
+    let sep_str = " · ";
+    let usable_title_w = area.width.saturating_sub(2) as usize;
+    let fixed_w = prefix_str.chars().count()
+        + sep_str.chars().count()
+        + badge_part.chars().count()
+        + early_reserved;
+    let label_budget = usable_title_w.saturating_sub(fixed_w);
+    let shown_label = truncate_chars(&snap.label, label_budget);
+
+    let mut title_spans = vec![
         Span::styled(
-            format!(" {focus_prefix}[{idx}] {} · ", snap.label),
+            format!("{prefix_str}{shown_label}{sep_str}"),
             Style::default()
                 .fg(if is_focused { pal.cyan } else { pal.fg })
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("{badge}{sync_mark} "),
+            badge_part,
             Style::default()
                 .fg(base_border_color)
                 .add_modifier(Modifier::BOLD),
         ),
-    ]);
+    ];
+    if let Some((pill_txt, pill_bg)) = early_pill {
+        title_spans.push(Span::styled(
+            pill_txt,
+            Style::default()
+                .fg(pal.bg)
+                .bg(pill_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+        title_spans.push(Span::raw(" "));
+    }
+    let title_line = Line::from(title_spans);
 
     let mut block = Block::default()
         .borders(Borders::ALL)
@@ -986,17 +1868,28 @@ fn render_account_card(
         return;
     }
 
+    let inner_width = area.width.saturating_sub(2) as usize;
     let name_width = if area.width >= 42 { 16 } else { 13 };
     let bar_width = if area.width >= 44 { 10 } else { 8 };
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(24);
 
-    let buckets_5h = snap.all_buckets(true);
+    let buckets_5h: Vec<(String, String, &BucketQuota)> = snap
+        .groups
+        .iter()
+        .flat_map(|g| {
+            let sname = g.short_name();
+            g.buckets
+                .iter()
+                .filter(|b| b.window == "5h")
+                .map(move |b| (g.name.clone(), sname.clone(), b))
+        })
+        .collect();
     if !buckets_5h.is_empty() {
         lines.push(Line::from(Span::styled(
             " 5-HOUR LIMIT",
             Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
         )));
-        for (g_short, b) in &buckets_5h {
+        for (raw_gname, g_short, b) in &buckets_5h {
             let mut row_spans = vec![Span::styled(
                 format!("  {} ", pad_group_name(g_short, name_width)),
                 Style::default().fg(pal.fg).add_modifier(Modifier::BOLD),
@@ -1008,15 +1901,37 @@ fn render_account_card(
                 Style::default().fg(pct_col).add_modifier(Modifier::BOLD),
             ));
             lines.push(Line::from(row_spans));
-            lines.push(build_reset_line(b, now_epoch, pal));
+            let bkey = (snap.profile_id.clone(), raw_gname.clone(), b.id.clone());
+            let early_ev = bucket_resets_48h.get(&bkey);
+            let is_global = early_ev.is_some_and(|ev| global_clusters.contains_key(&ev.event_id));
+            let sched_ev = if early_ev.is_none() {
+                bucket_sched_wk_48h.get(&bkey)
+            } else {
+                None
+            };
+            lines.push(build_reset_line(
+                b,
+                now_epoch,
+                inner_width,
+                early_ev,
+                is_global,
+                sched_ev,
+                pal,
+            ));
         }
     }
 
     if !only_5h {
-        let buckets_wk: Vec<(String, &BucketQuota)> = snap
-            .all_buckets(false)
-            .into_iter()
-            .filter(|(_, b)| b.window != "5h")
+        let buckets_wk: Vec<(String, String, &BucketQuota)> = snap
+            .groups
+            .iter()
+            .flat_map(|g| {
+                let sname = g.short_name();
+                g.buckets
+                    .iter()
+                    .filter(|b| b.window != "5h")
+                    .map(move |b| (g.name.clone(), sname.clone(), b))
+            })
             .collect();
         if !buckets_wk.is_empty() {
             if !buckets_5h.is_empty() {
@@ -1026,7 +1941,7 @@ fn render_account_card(
                 " WEEKLY LIMIT",
                 Style::default().fg(pal.purple).add_modifier(Modifier::BOLD),
             )));
-            for (g_short, b) in &buckets_wk {
+            for (raw_gname, g_short, b) in &buckets_wk {
                 let mut row_spans = vec![Span::styled(
                     format!("  {} ", pad_group_name(g_short, name_width)),
                     Style::default().fg(pal.fg).add_modifier(Modifier::BOLD),
@@ -1038,14 +1953,30 @@ fn render_account_card(
                     Style::default().fg(pct_col).add_modifier(Modifier::BOLD),
                 ));
                 lines.push(Line::from(row_spans));
-                lines.push(build_reset_line(b, now_epoch, pal));
+                let bkey = (snap.profile_id.clone(), raw_gname.clone(), b.id.clone());
+                let early_ev = bucket_resets_48h.get(&bkey);
+                let is_global =
+                    early_ev.is_some_and(|ev| global_clusters.contains_key(&ev.event_id));
+                let sched_ev = if early_ev.is_none() {
+                    bucket_sched_wk_48h.get(&bkey)
+                } else {
+                    None
+                };
+                lines.push(build_reset_line(
+                    b,
+                    now_epoch,
+                    inner_width,
+                    early_ev,
+                    is_global,
+                    sched_ev,
+                    pal,
+                ));
             }
         }
     }
 
     // Quota-First Layout Invariant: only render RECENT SESSIONS in remaining vertical space
     let inner_height = area.height.saturating_sub(2) as usize;
-    let inner_width = area.width.saturating_sub(2) as usize;
     let remaining_lines = inner_height.saturating_sub(lines.len());
 
     if remaining_lines >= 3 {
@@ -1168,23 +2099,85 @@ fn render_quota_tab(
     } else {
         "All (5h + Weekly)"
     };
+    let short_filter = if state.config.filter_mode == "5h" {
+        "5h"
+    } else {
+        "All"
+    };
     let updated_str = format_epoch_hms(state.last_sync_epoch);
-    let sync_status = if state.is_syncing {
+    let badge_opt = if state.cached_early_24h_count > 0 {
+        Some(if area.width < 100 {
+            (
+                format!(" │ EARLY:{}", state.cached_early_24h_count),
+                if state.cached_early_24h_global.is_some() {
+                    pal.accent
+                } else {
+                    pal.purple
+                },
+            )
+        } else if let Some(g) = state.cached_early_24h_global {
+            (
+                format!(
+                    "  │  GLOBAL: {}/{} (24h)",
+                    g.distinct_profiles, g.total_profiles
+                ),
+                pal.accent,
+            )
+        } else {
+            (
+                format!("  │  EARLY: {} (24h)", state.cached_early_24h_count),
+                pal.purple,
+            )
+        })
+    } else {
+        None
+    };
+
+    let usable_banner_w = area.width.saturating_sub(2) as usize;
+    let badge_w = badge_opt
+        .as_ref()
+        .map_or(0, |(txt, _)| txt.chars().count());
+    let full_prefix = " AGY MULTI-ACCOUNT QUOTA  │  ";
+    let compact_prefix = " AGY QUOTA │ ";
+    let full_status = if state.is_syncing {
         format!("Syncing {} accounts...", state.profiles.len())
     } else {
         format!(
             "Interval: {interval_min}m ({pm:02}:{ps:02}) · Filter: {filter_label} · Updated: {updated_str}"
         )
     };
+    let compact_status = if state.is_syncing {
+        format!("Syncing {}...", state.profiles.len())
+    } else {
+        format!("{interval_min}m ({pm:02}:{ps:02}) · {short_filter} · {updated_str}")
+    };
 
-    let banner_block = card_block(
-        Span::styled(
-            format!(" AGY MULTI-ACCOUNT QUOTA  │  {sync_status} "),
-            Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
-        ),
-        pal.accent,
-        pal,
-    );
+    let (banner_prefix, sync_status) = if area.width >= 128
+        && full_prefix.chars().count() + full_status.chars().count() + badge_w < usable_banner_w
+    {
+        (full_prefix, full_status)
+    } else if full_prefix.chars().count() + compact_status.chars().count() + badge_w
+        < usable_banner_w
+    {
+        (full_prefix, compact_status)
+    } else {
+        let status_budget =
+            usable_banner_w.saturating_sub(compact_prefix.chars().count() + badge_w + 1);
+        (compact_prefix, truncate_chars(&compact_status, status_budget))
+    };
+
+    let mut banner_title_spans = vec![Span::styled(
+        format!("{banner_prefix}{sync_status}"),
+        Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+    )];
+    if let Some((badge_text, badge_col)) = badge_opt {
+        banner_title_spans.push(Span::styled(
+            badge_text,
+            Style::default().fg(badge_col).add_modifier(Modifier::BOLD),
+        ));
+    }
+    banner_title_spans.push(Span::raw(" "));
+    let banner_block = card_block(Line::from(banner_title_spans), pal.accent, pal);
 
     let mut rec_spans = vec![Span::styled(
         " BEST ACCOUNT  >  ",
@@ -1258,6 +2251,7 @@ fn render_quota_tab(
             let flat_idx = start_idx + c_idx;
             let snap_opt = state.snapshots.get(&prof.id);
             let t_badge = state.cached_profile_7d_badges.get(&prof.id);
+            let early_24h_badge = state.cached_profile_early_24h.get(&prof.id);
             let is_best = top_ids.contains(&prof.id);
             let is_focused = flat_idx == focused_idx;
             let sel_sess_idx = state
@@ -1272,6 +2266,10 @@ fn render_quota_tab(
                 prof,
                 snap_opt,
                 t_badge,
+                early_24h_badge,
+                &state.cached_global_clusters,
+                &state.cached_bucket_resets_48h,
+                &state.cached_bucket_sched_wk_48h,
                 now_epoch,
                 only_5h,
                 is_best,
@@ -2888,6 +3886,670 @@ fn render_sessions_tab(
     }
 }
 
+fn build_reset_kind_cell(
+    ev: &ResetEvent,
+    global_info: Option<&GlobalClusterInfo>,
+    compact: bool,
+    cell_width: usize,
+    row_bg: Color,
+    is_sel: bool,
+    pal: &ThemePalette,
+) -> Vec<Span<'static>> {
+    let muted_fg = if is_sel { pal.fg } else { pal.muted };
+    let sched_wk_fg = if is_sel { pal.fg } else { pal.ok };
+    let (text, style) = if let Some(g) = global_info {
+        (
+            format!("GLOBAL {}/{}", g.distinct_profiles, g.total_profiles),
+            Style::default()
+                .fg(pal.bg)
+                .bg(pal.accent)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        match ev.kind {
+            ResetKind::Early => (
+                "EARLY".to_string(),
+                Style::default()
+                    .fg(pal.bg)
+                    .bg(pal.purple)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            ResetKind::Scheduled => {
+                let wtag = short_window_tag(&ev.window);
+                if ev.window.eq_ignore_ascii_case("weekly") {
+                    (
+                        if compact {
+                            "SCHED(wk)".to_string()
+                        } else {
+                            "SCHED (wk)".to_string()
+                        },
+                        Style::default().fg(sched_wk_fg).bg(row_bg),
+                    )
+                } else {
+                    (
+                        if compact {
+                            format!("SCHED({wtag})")
+                        } else {
+                            format!("SCHED ({wtag})")
+                        },
+                        Style::default().fg(muted_fg).bg(row_bg),
+                    )
+                }
+            }
+            ResetKind::Shift => ("SHIFT".to_string(), Style::default().fg(muted_fg).bg(row_bg)),
+        }
+    };
+    let clipped = truncate_chars(&text, cell_width);
+    let pad = cell_width.saturating_sub(clipped.chars().count());
+    let mut spans = vec![Span::styled(clipped, style)];
+    if pad > 0 {
+        spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
+    }
+    spans
+}
+
+fn build_reset_detail_lines(
+    ev: &ResetEvent,
+    global_info: Option<&GlobalClusterInfo>,
+    now_epoch: f64,
+    narrow: bool,
+    pal: &ThemePalette,
+) -> Vec<Line<'static>> {
+    let wtag = short_window_tag(&ev.window);
+    let (gap_text, is_gap_warn) = format_gap_compact(ev.prev_fetched_at_epoch, ev.detected_at_epoch);
+    let prev_pct = (safe_fraction(ev.prev_fraction) * 100.0).round() as i32;
+    let new_pct = (safe_fraction(ev.new_fraction) * 100.0).round() as i32;
+    let delta_pct = new_pct - prev_pct;
+    let delta_str = if ev.kind == ResetKind::Shift {
+        "0%".to_string()
+    } else if delta_pct >= 0 {
+        format!("+{delta_pct}%")
+    } else {
+        format!("{delta_pct}%")
+    };
+
+    let prev_reset_str = format_local_epoch_dm_hm(ev.prev_reset_epoch);
+    let new_reset_str = format_local_epoch_dm_hm(ev.new_reset_epoch);
+    let sched_delta = match ev.kind {
+        ResetKind::Early => match ev.prev_reset_epoch {
+            Some(rep) if rep > ev.detected_at_epoch => {
+                format!(" ({} early)", format_duration_compact(rep - ev.detected_at_epoch))
+            }
+            _ => String::new(),
+        },
+        ResetKind::Shift => match (ev.prev_reset_epoch, ev.new_reset_epoch) {
+            (Some(p), Some(n)) => {
+                let sign = if n >= p { "+" } else { "-" };
+                format!(" ({sign}{} shift)", format_duration_compact(n - p))
+            }
+            _ => String::new(),
+        },
+        ResetKind::Scheduled => String::new(),
+    };
+
+    let show_auto_prime_note = is_likely_auto_prime(ev);
+
+    let mut head_spans = if let Some(g) = global_info {
+        vec![Span::styled(
+            format!(" GLOBAL {}/{} ", g.distinct_profiles, g.total_profiles),
+            Style::default()
+                .fg(pal.bg)
+                .bg(pal.accent)
+                .add_modifier(Modifier::BOLD),
+        )]
+    } else {
+        match ev.kind {
+            ResetKind::Early => vec![Span::styled(
+                " EARLY ",
+                Style::default()
+                    .fg(pal.bg)
+                    .bg(pal.purple)
+                    .add_modifier(Modifier::BOLD),
+            )],
+            ResetKind::Scheduled => {
+                let wtag = short_window_tag(&ev.window);
+                let fg = if ev.window.eq_ignore_ascii_case("weekly") {
+                    pal.ok
+                } else {
+                    pal.muted
+                };
+                vec![Span::styled(
+                    format!("SCHED ({wtag})"),
+                    Style::default().fg(fg),
+                )]
+            }
+            ResetKind::Shift => vec![Span::styled("SHIFT", Style::default().fg(pal.muted))],
+        }
+    };
+    let label_display = if narrow {
+        truncate_chars(&ev.label, 14)
+    } else {
+        ev.label.clone()
+    };
+    let pid_display = if narrow {
+        truncate_chars(&ev.profile_id, 14)
+    } else {
+        ev.profile_id.clone()
+    };
+    let g_display = if narrow {
+        short_group_list(&ev.group_name, 14)
+    } else {
+        ev.group_name.clone()
+    };
+    let head_group_tag = if narrow {
+        format!(" ({wtag})")
+    } else {
+        format!(" ({})", ev.window)
+    };
+    head_spans.push(Span::styled(
+        format!(" {label_display} ({pid_display}) · {g_display}{head_group_tag}"),
+        Style::default().fg(pal.fg).add_modifier(Modifier::BOLD),
+    ));
+
+    if narrow {
+        let mut lines = vec![Line::from(head_spans)];
+        if is_gap_warn {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "DETECTION WINDOW: ",
+                    Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format_detection_window(ev.prev_fetched_at_epoch, ev.detected_at_epoch),
+                    Style::default().fg(pal.fg),
+                ),
+                Span::styled(
+                    format!(" ({gap_text} gap)"),
+                    Style::default().fg(pal.warn).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                "Exact reset time unknown due to offline/poll gap.",
+                Style::default().fg(pal.muted),
+            )));
+        } else {
+            let det_local = format_local_epoch_dm_hm(Some(ev.detected_at_epoch));
+            let ago = format_relative_ago(ev.detected_at_epoch, now_epoch);
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "DETECTION WINDOW: ",
+                    Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{det_local} ({ago} ago · {gap_text} gap)"),
+                    Style::default().fg(pal.fg),
+                ),
+            ]));
+        }
+        lines.push(Line::from(vec![
+            Span::styled(
+                "QUOTA CHANGE: ",
+                Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{prev_pct}% → {new_pct}% ({delta_str})"),
+                Style::default().fg(pal.fg),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(
+                "RESET SCHEDULE: ",
+                Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{prev_reset_str} → {new_reset_str}{sched_delta}"),
+                Style::default().fg(pal.fg),
+            ),
+        ]));
+        if let Some(g) = global_info {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "CORRELATION: ",
+                    Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "GLOBAL ({}/{} profiles) within 30m",
+                        g.distinct_profiles, g.total_profiles
+                    ),
+                    Style::default().fg(pal.fg),
+                ),
+            ]));
+        }
+        if show_auto_prime_note {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "NOTES: ",
+                    Style::default().fg(pal.purple).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "~99% is consistent with auto-priming timer start.",
+                    Style::default().fg(pal.muted),
+                ),
+            ]));
+        } else if ev.kind == ResetKind::Shift {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "NOTES: ",
+                    Style::default().fg(pal.muted).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "Schedule shifted without recovery. No alert sent.",
+                    Style::default().fg(pal.muted),
+                ),
+            ]));
+        }
+        return lines;
+    }
+
+    let mut lines = vec![Line::from(head_spans), Line::from("")];
+    lines.push(Line::from(Span::styled(
+        "DETECTION WINDOW",
+        Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+    )));
+    if is_gap_warn {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(
+                    "Window: {} ",
+                    format_detection_window(ev.prev_fetched_at_epoch, ev.detected_at_epoch)
+                ),
+                Style::default().fg(pal.fg),
+            ),
+            Span::styled(
+                format!("({gap_text} gap)"),
+                Style::default().fg(pal.warn).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(Span::styled(
+            "Exact reset time unknown due to offline/poll gap.",
+            Style::default().fg(pal.muted),
+        )));
+    } else {
+        let det_local = format_local_epoch_dm_hm(Some(ev.detected_at_epoch));
+        let ago = format_relative_ago(ev.detected_at_epoch, now_epoch);
+        lines.push(Line::from(Span::styled(
+            format!("Detected: {det_local} ({ago} ago · {gap_text} poll gap)"),
+            Style::default().fg(pal.fg),
+        )));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "QUOTA CHANGE",
+        Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(Span::styled(
+        format!("{prev_pct}% → {new_pct}% ({delta_str})"),
+        Style::default().fg(pal.fg),
+    )));
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "RESET SCHEDULE",
+        Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(Span::styled(
+        format!("{prev_reset_str} → {new_reset_str}{sched_delta}"),
+        Style::default().fg(pal.fg),
+    )));
+
+    if let Some(g) = global_info {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "CORRELATION",
+            Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "GLOBAL ({}/{} profiles) — {} of {} accounts saw an Early {} ({}) reset within 30m (likely provider-side reset).",
+                g.distinct_profiles,
+                g.total_profiles,
+                g.distinct_profiles,
+                g.total_profiles,
+                ev.group_name,
+                ev.window
+            ),
+            Style::default().fg(pal.fg),
+        )));
+    }
+
+    if show_auto_prime_note || ev.kind == ResetKind::Shift {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "NOTES",
+            Style::default().fg(pal.purple).add_modifier(Modifier::BOLD),
+        )));
+        if show_auto_prime_note {
+            lines.push(Line::from(Span::styled(
+                "~99% after recovery is consistent with auto-priming consuming a tiny fraction to start the timer.",
+                Style::default().fg(pal.muted),
+            )));
+        }
+        if ev.kind == ResetKind::Shift {
+            lines.push(Line::from(Span::styled(
+                "Schedule shifted without quota recovery. No alert sent.",
+                Style::default().fg(pal.muted),
+            )));
+        }
+    }
+
+    lines
+}
+
+fn render_resets_tab(
+    frame: &mut Frame,
+    area: Rect,
+    state: &DashboardState,
+    now_epoch: f64,
+    pal: &ThemePalette,
+) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(8)])
+        .split(area);
+
+    let prof_label = state.analytics_profile_filter.as_deref().unwrap_or("All");
+    let filter_label = if state.resets_early_only {
+        "Early Only"
+    } else {
+        "All"
+    };
+    let kpis = state.cached_reset_kpis;
+
+    let kpi_block = card_block(
+        Span::styled(
+            format!(
+                " RESETS ({}) │ {} · {} · {} ",
+                kpis.total,
+                state.analytics_window.as_str(),
+                prof_label,
+                filter_label
+            ),
+            Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+        ),
+        pal.accent,
+        pal,
+    );
+    let kpi_line = if area.width >= 100 {
+        Line::from(vec![
+            Span::styled(" Total: ", Style::default().fg(pal.muted)),
+            Span::styled(
+                format!("{}", kpis.total),
+                Style::default().fg(pal.fg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("   │   Early: ", Style::default().fg(pal.muted)),
+            Span::styled(
+                format!("{}", kpis.early),
+                Style::default().fg(pal.purple).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("   │   Scheduled: ", Style::default().fg(pal.muted)),
+            Span::styled(format!("{}", kpis.scheduled), Style::default().fg(pal.ok)),
+            Span::styled("   │   Shift: ", Style::default().fg(pal.muted)),
+            Span::styled(format!("{}", kpis.shift), Style::default().fg(pal.muted)),
+            Span::styled("   │   Global: ", Style::default().fg(pal.muted)),
+            Span::styled(
+                format!("{} cluster(s) ", kpis.global_clusters),
+                Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(" Tot:", Style::default().fg(pal.muted)),
+            Span::styled(
+                format!("{}", kpis.total),
+                Style::default().fg(pal.fg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · Early:", Style::default().fg(pal.muted)),
+            Span::styled(
+                format!("{}", kpis.early),
+                Style::default().fg(pal.purple).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · Sched:", Style::default().fg(pal.muted)),
+            Span::styled(format!("{}", kpis.scheduled), Style::default().fg(pal.ok)),
+            Span::styled(" · Shift:", Style::default().fg(pal.muted)),
+            Span::styled(format!("{}", kpis.shift), Style::default().fg(pal.muted)),
+            Span::styled(" · Glob:", Style::default().fg(pal.muted)),
+            Span::styled(
+                format!("{} ", kpis.global_clusters),
+                Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+            ),
+        ])
+    };
+    frame.render_widget(Paragraph::new(kpi_line).block(kpi_block), chunks[0]);
+
+    let body_area = chunks[1];
+    if state.cached_reset_indices.is_empty() {
+        let empty_block = card_block(
+            Span::styled(
+                " History ",
+                Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+            ),
+            pal.bar_empty,
+            pal,
+        );
+        let empty_lines = if state.reset_events.is_empty() {
+            vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  No quota resets recorded yet — baseline seeded. Resets appear here after the next quota recovery or schedule shift.",
+                    Style::default().fg(pal.fg),
+                )),
+                Line::from(Span::styled(
+                    format!(
+                        "  Polling every {}m across {} profile(s).",
+                        state.config.poll_interval / 60,
+                        state.profiles.len()
+                    ),
+                    Style::default().fg(pal.muted),
+                )),
+            ]
+        } else {
+            vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!(
+                        "  No resets match current filter ({} · {} · {}).",
+                        state.analytics_window.as_str(),
+                        prof_label,
+                        filter_label
+                    ),
+                    Style::default().fg(pal.fg),
+                )),
+                Line::from(Span::styled(
+                    "  Press w to widen window, p for All profiles, or f to toggle Early.",
+                    Style::default().fg(pal.muted),
+                )),
+            ]
+        };
+        frame.render_widget(
+            Paragraph::new(empty_lines)
+                .block(empty_block)
+                .wrap(Wrap { trim: false }),
+            body_area,
+        );
+        return;
+    }
+
+    let is_wide = area.width >= 140;
+    let is_narrow = area.width < 110;
+    let (list_area, detail_area) = if is_wide {
+        let panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(body_area);
+        (panes[0], panes[1])
+    } else if is_narrow {
+        let panes = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(8), Constraint::Length(9)])
+            .split(body_area);
+        (panes[0], panes[1])
+    } else {
+        let panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
+            .split(body_area);
+        (panes[0], panes[1])
+    };
+
+    let list_len = state.cached_reset_indices.len();
+    let sel = state.resets_selected_idx.min(list_len.saturating_sub(1));
+    let max_vis = list_area.height.saturating_sub(3).max(1) as usize;
+    let start = if sel >= max_vis {
+        sel + 1 - max_vis
+    } else {
+        0
+    };
+    let list_title = if list_len > max_vis {
+        format!(" Reset Events ({}/{}) ", sel + 1, list_len)
+    } else {
+        " Reset Events ".to_string()
+    };
+    let list_block = card_block(
+        Span::styled(
+            list_title,
+            Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+        ),
+        pal.accent,
+        pal,
+    );
+
+    let max_total_profiles = state
+        .cached_global_clusters
+        .values()
+        .map(|g| g.total_profiles)
+        .max()
+        .unwrap_or(state.profiles.len());
+    let has_two_digit_profiles = max_total_profiles >= 10;
+
+    let (compact_kind, age_w, kind_w, prof_w, bucket_w, change_w, gap_w, show_gap) = if is_wide {
+        (false, 5usize, 12usize, 9usize, 22usize, 11usize, 6usize, true)
+    } else if is_narrow {
+        let kw = if has_two_digit_profiles { 12 } else { 10 };
+        (true, 4usize, kw, 8usize, 15usize, 9usize, 0usize, false)
+    } else {
+        let (kw, bw) = if has_two_digit_profiles {
+            (12usize, 15usize)
+        } else {
+            (10usize, 17usize)
+        };
+        (true, 4usize, kw, 7usize, bw, 9usize, 6usize, true)
+    };
+    let prof_hdr = if is_wide { "Profile" } else { "Prof" };
+    let bucket_hdr = if is_wide { "Group / Bucket" } else { "Bucket" };
+    let mut hdr_text = format!(
+        "  {:<age_w$} {:<kind_w$} {:<prof_w$} {:<bucket_w$} {:<change_w$}",
+        "Age", "Kind", prof_hdr, bucket_hdr, "Change"
+    );
+    if show_gap {
+        hdr_text.push_str(&format!(" {:<gap_w$}", "Gap"));
+    }
+
+    let mut list_lines = vec![Line::from(Span::styled(
+        hdr_text,
+        Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+    ))];
+
+    for (idx, &ev_idx) in state
+        .cached_reset_indices
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(max_vis)
+    {
+        let ev = &state.reset_events[ev_idx];
+        let is_sel = idx == sel;
+        let row_bg = if is_sel { pal.bar_empty } else { pal.panel_bg };
+        let fg_main = pal.fg;
+        let fg_muted = if is_sel { pal.fg } else { pal.muted };
+        let global_info = state.cached_global_clusters.get(&ev.event_id);
+
+        let prefix = if is_sel {
+            Span::styled(
+                "▸ ",
+                Style::default()
+                    .fg(pal.fg)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled("  ", Style::default().bg(row_bg))
+        };
+
+        let age = format_relative_ago(ev.detected_at_epoch, now_epoch);
+        let bucket_str = format_bucket_compact(&ev.group_name, &ev.window, bucket_w);
+        let change_str = format_pct_change(ev);
+
+        let mut spans = vec![
+            prefix,
+            Span::styled(
+                format!("{age:<age_w$} "),
+                Style::default().fg(fg_muted).bg(row_bg),
+            ),
+        ];
+        spans.extend(build_reset_kind_cell(
+            ev,
+            global_info,
+            compact_kind,
+            kind_w,
+            row_bg,
+            is_sel,
+            pal,
+        ));
+        spans.push(Span::styled(" ", Style::default().bg(row_bg)));
+        spans.push(Span::styled(
+            format!("{} ", pad_group_name(&ev.profile_id, prof_w)),
+            Style::default().fg(fg_main).bg(row_bg),
+        ));
+        spans.push(Span::styled(
+            format!("{} ", pad_group_name(&bucket_str, bucket_w)),
+            Style::default().fg(fg_main).bg(row_bg),
+        ));
+        spans.push(Span::styled(
+            format!("{change_str:<change_w$}"),
+            Style::default().fg(fg_main).bg(row_bg),
+        ));
+        if show_gap {
+            let (gap_str, is_warn) =
+                format_gap_compact(ev.prev_fetched_at_epoch, ev.detected_at_epoch);
+            let gap_col = if is_sel {
+                pal.fg
+            } else if is_warn {
+                pal.warn
+            } else {
+                pal.muted
+            };
+            spans.push(Span::styled(" ", Style::default().bg(row_bg)));
+            spans.push(Span::styled(
+                truncate_chars(&format!("{gap_str:<gap_w$}"), gap_w),
+                Style::default().fg(gap_col).bg(row_bg),
+            ));
+        }
+        list_lines.push(Line::from(spans));
+    }
+
+    frame.render_widget(Paragraph::new(list_lines).block(list_block), list_area);
+
+    let detail_block = card_block(
+        Span::styled(
+            " Reset Detail ",
+            Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+        ),
+        pal.accent,
+        pal,
+    );
+    let sel_ev = &state.reset_events[state.cached_reset_indices[sel]];
+    let sel_global = state.cached_global_clusters.get(&sel_ev.event_id);
+    let detail_lines = build_reset_detail_lines(sel_ev, sel_global, now_epoch, is_narrow, pal);
+    frame.render_widget(
+        Paragraph::new(detail_lines)
+            .block(detail_block)
+            .wrap(Wrap { trim: false }),
+        detail_area,
+    );
+}
+
 pub fn render_dashboard(frame: &mut Frame, state: &DashboardState) {
     let pal = palette_for_theme(&state.config.theme);
     let now_epoch = now_epoch_secs();
@@ -2907,11 +4569,60 @@ pub fn render_dashboard(frame: &mut Frame, state: &DashboardState) {
         ])
         .split(area);
 
-    // 1. Top Header Bar with 3 Tabs (left) & theme + live clock (right-aligned)
+    // 1. Top Header Bar with 4 Tabs (left) & theme + live clock (right-aligned)
     let clock_str = Local::now().format("%H:%M:%S").to_string();
+    let tab_entries: Vec<(String, Style)> = TuiTab::ALL
+        .iter()
+        .map(|&tab| {
+            let is_active = tab == state.active_tab;
+            let label = if tab == TuiTab::Sessions && state.cached_live_count > 0 {
+                format!(" {} ({}) ", tab.label(), state.cached_live_count)
+            } else if tab == TuiTab::Resets && state.cached_early_24h_count > 0 {
+                format!(" {} ({}) ", tab.label(), state.cached_early_24h_count)
+            } else {
+                format!(" {} ", tab.label())
+            };
+            let style = if is_active {
+                Style::default()
+                    .fg(pal.bg)
+                    .bg(pal.cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else if tab == TuiTab::Sessions && state.cached_live_count > 0 {
+                Style::default().fg(pal.best).add_modifier(Modifier::BOLD)
+            } else if tab == TuiTab::Resets && state.cached_early_24h_count > 0 {
+                Style::default().fg(pal.purple).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(pal.muted)
+            };
+            (label, style)
+        })
+        .collect();
+    let tabs_width: usize = tab_entries
+        .iter()
+        .map(|(lbl, _)| lbl.chars().count() + 1)
+        .sum();
+    let full_brand = " AGY Quota Monitor ";
+    let short_brand = " AGY ";
+    let full_right = format!("{} · {clock_str} ", state.config.theme);
+    let short_right = format!("{clock_str} ");
+    let full_right_w = full_right.chars().count() + 2;
+    let short_right_w = short_right.chars().count() + 2;
+    let total_w = area.width as usize;
+
+    let (brand_label, right_text) =
+        if full_brand.chars().count() + 1 + tabs_width + full_right_w <= total_w {
+            (full_brand, full_right)
+        } else if short_brand.chars().count() + 1 + tabs_width + full_right_w <= total_w {
+            (short_brand, full_right)
+        } else if full_brand.chars().count() + 1 + tabs_width + short_right_w <= total_w {
+            (full_brand, short_right)
+        } else {
+            (short_brand, short_right)
+        };
+
     let mut header_left = vec![
         Span::styled(
-            " AGY Quota Monitor ",
+            brand_label,
             Style::default()
                 .fg(pal.bg)
                 .bg(pal.accent)
@@ -2919,23 +4630,7 @@ pub fn render_dashboard(frame: &mut Frame, state: &DashboardState) {
         ),
         Span::raw(" "),
     ];
-    for tab in TuiTab::ALL {
-        let is_active = tab == state.active_tab;
-        let label = if tab == TuiTab::Sessions && state.cached_live_count > 0 {
-            format!(" {} ({}) ", tab.label(), state.cached_live_count)
-        } else {
-            format!(" {} ", tab.label())
-        };
-        let style = if is_active {
-            Style::default()
-                .fg(pal.bg)
-                .bg(pal.cyan)
-                .add_modifier(Modifier::BOLD)
-        } else if tab == TuiTab::Sessions && state.cached_live_count > 0 {
-            Style::default().fg(pal.best).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(pal.muted)
-        };
+    for (label, style) in tab_entries {
         header_left.push(Span::styled(label, style));
         header_left.push(Span::raw(" "));
     }
@@ -2945,7 +4640,6 @@ pub fn render_dashboard(frame: &mut Frame, state: &DashboardState) {
     } else {
         Span::styled("● ", Style::default().fg(pal.best))
     };
-    let right_text = format!("{} · {clock_str} ", state.config.theme);
     let right_w = (right_text.chars().count() as u16 + 2).min(root_chunks[0].width / 2);
     let hdr_cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -2971,11 +4665,38 @@ pub fn render_dashboard(frame: &mut Frame, state: &DashboardState) {
         TuiTab::Quota => render_quota_tab(frame, root_chunks[1], state, now_epoch, &pal),
         TuiTab::Analytics => render_analytics_tab(frame, root_chunks[1], state, now_epoch, &pal),
         TuiTab::Sessions => render_sessions_tab(frame, root_chunks[1], state, now_epoch, &pal),
+        TuiTab::Resets => render_resets_tab(frame, root_chunks[1], state, now_epoch, &pal),
     }
 
     // 3. Bottom Keybindings & Toast Footer
-    let mut footer_spans = footer_hints(&[("[/]", "Tab", pal.purple)], &pal);
-    match state.active_tab {
+    let active_toast = state.toast.as_ref().filter(|t| !t.is_expired());
+    let footer_spans = if let Some(toast) = active_toast {
+        let toast_spans = build_toast_spans(toast, &pal);
+        let hint_spans = build_tab_footer_hints(state.active_tab, &pal);
+        if toast.is_alert()
+            || area.width < 110
+            || spans_width(&hint_spans) + 3 + spans_width(&toast_spans) > area.width as usize
+        {
+            toast_spans
+        } else {
+            let mut spans = hint_spans;
+            spans.push(Span::styled(" │ ", Style::default().fg(pal.muted)));
+            spans.extend(toast_spans);
+            spans
+        }
+    } else {
+        build_tab_footer_hints(state.active_tab, &pal)
+    };
+
+    frame.render_widget(
+        Paragraph::new(Line::from(footer_spans)).style(Style::default().bg(pal.panel_bg)),
+        root_chunks[2],
+    );
+}
+
+fn build_tab_footer_hints(tab: TuiTab, pal: &ThemePalette) -> Vec<Span<'static>> {
+    let mut footer_spans = footer_hints(&[("[/]", "Tab", pal.purple)], pal);
+    match tab {
         TuiTab::Quota => {
             footer_spans.extend(footer_hints(
                 &[
@@ -2988,7 +4709,7 @@ pub fn render_dashboard(frame: &mut Frame, state: &DashboardState) {
                     ("t", "Theme", pal.accent),
                     ("q", "Quit", pal.crit),
                 ],
-                &pal,
+                pal,
             ));
         }
         TuiTab::Analytics => {
@@ -3000,7 +4721,7 @@ pub fn render_dashboard(frame: &mut Frame, state: &DashboardState) {
                     ("t", "Theme", pal.accent),
                     ("q", "Quit", pal.crit),
                 ],
-                &pal,
+                pal,
             ));
         }
         TuiTab::Sessions => {
@@ -3014,25 +4735,24 @@ pub fn render_dashboard(frame: &mut Frame, state: &DashboardState) {
                     ("r", "Refresh", pal.accent),
                     ("q", "Quit", pal.crit),
                 ],
-                &pal,
+                pal,
+            ));
+        }
+        TuiTab::Resets => {
+            footer_spans.extend(footer_hints(
+                &[
+                    ("w", "Window", pal.accent),
+                    ("p", "Profile", pal.accent),
+                    ("f", "Early", pal.accent),
+                    ("j/k", "Move", pal.cyan),
+                    ("r", "Refresh", pal.accent),
+                    ("q", "Quit", pal.crit),
+                ],
+                pal,
             ));
         }
     }
-
-    if let Some((msg, ts)) = &state.toast {
-        if ts.elapsed() < Duration::from_secs(3) {
-            footer_spans.push(Span::styled(" │ ", Style::default().fg(pal.muted)));
-            footer_spans.push(Span::styled(
-                msg.clone(),
-                Style::default().fg(pal.best).add_modifier(Modifier::BOLD),
-            ));
-        }
-    }
-
-    frame.render_widget(
-        Paragraph::new(Line::from(footer_spans)).style(Style::default().bg(pal.panel_bg)),
-        root_chunks[2],
-    );
+    footer_spans
 }
 
 struct TerminalCleanupGuard;
@@ -3183,6 +4903,10 @@ fn handle_tui_key(state: &mut DashboardState, key: KeyEvent) -> KeyAction {
             state.set_tab(TuiTab::Sessions);
             return KeyAction::Continue;
         }
+        KeyCode::F(4) => {
+            state.set_tab(TuiTab::Resets);
+            return KeyAction::Continue;
+        }
         KeyCode::Char('t') | KeyCode::Char('T') => {
             state.cycle_theme();
             save_user_preferences(
@@ -3219,19 +4943,16 @@ fn handle_tui_key(state: &mut DashboardState, key: KeyEvent) -> KeyAction {
                 {
                     match spawn_ptyxis_session_tab(&prof, &sess, None) {
                         Ok(()) => {
-                            state.toast = Some((
-                                format!(
-                                    "Opened {} ({}) in new Ptyxis tab",
-                                    sess.short_id(),
-                                    prof.command_hint
-                                ),
-                                Instant::now(),
+                            state.set_info_toast(format!(
+                                "Opened {} ({}) in new Ptyxis tab",
+                                sess.short_id(),
+                                prof.command_hint
                             ));
                         }
                         Err(e) => {
-                            state.toast = Some((
-                                format!("Open failed: {}", redact_sensitive_text(&e.to_string(), 80)),
-                                Instant::now(),
+                            state.set_info_toast(format!(
+                                "Open failed: {}",
+                                redact_sensitive_text(&e.to_string(), 80)
                             ));
                         }
                     }
@@ -3244,15 +4965,12 @@ fn handle_tui_key(state: &mut DashboardState, key: KeyEvent) -> KeyAction {
                     let cmd_str = format_resume_command_string(&prof, &sess, None);
                     match copy_to_clipboard(&cmd_str, None) {
                         Ok(()) => {
-                            state.toast = Some((format!("Copied: {cmd_str}"), Instant::now()));
+                            state.set_info_toast(format!("Copied: {cmd_str}"));
                         }
                         Err(e) => {
-                            state.toast = Some((
-                                format!(
-                                    "Clipboard error: {}",
-                                    redact_sensitive_text(&e.to_string(), 80)
-                                ),
-                                Instant::now(),
+                            state.set_info_toast(format!(
+                                "Clipboard error: {}",
+                                redact_sensitive_text(&e.to_string(), 80)
                             ));
                         }
                     }
@@ -3330,6 +5048,38 @@ fn handle_tui_key(state: &mut DashboardState, key: KeyEvent) -> KeyAction {
                 _ => {}
             }
         }
+        TuiTab::Resets => {
+            let list_len = state.cached_reset_indices.len();
+            match key.code {
+                KeyCode::Down | KeyCode::Char('j') if list_len > 0 => {
+                    state.resets_selected_idx = (state.resets_selected_idx + 1) % list_len;
+                }
+                KeyCode::Up | KeyCode::Char('k') if list_len > 0 => {
+                    state.resets_selected_idx = if state.resets_selected_idx == 0 {
+                        list_len - 1
+                    } else {
+                        state.resets_selected_idx - 1
+                    };
+                }
+                KeyCode::PageDown | KeyCode::Char('J') if list_len > 0 => {
+                    state.resets_selected_idx = (state.resets_selected_idx + 5).min(list_len - 1);
+                }
+                KeyCode::PageUp | KeyCode::Char('K') if list_len > 0 => {
+                    state.resets_selected_idx = state.resets_selected_idx.saturating_sub(5);
+                }
+                KeyCode::Home | KeyCode::Char('g') if list_len > 0 => {
+                    state.resets_selected_idx = 0;
+                }
+                KeyCode::End | KeyCode::Char('G') if list_len > 0 => {
+                    state.resets_selected_idx = list_len - 1;
+                }
+                KeyCode::Char('f') | KeyCode::Char('F') => state.cycle_resets_early_only(),
+                KeyCode::Char('w') | KeyCode::Char('W') => state.cycle_analytics_window(),
+                KeyCode::Char('p') | KeyCode::Char('P') => state.cycle_analytics_profile_filter(),
+                KeyCode::Char('r') | KeyCode::Char('R') => return KeyAction::RefreshQuota,
+                _ => {}
+            }
+        }
     }
 
     KeyAction::Continue
@@ -3339,6 +5089,7 @@ pub fn run_live_tui(collector: &Arc<QuotaCollector>, config: AppConfig) -> io::R
     let cached = collector.load_cached();
     let profiles = collector.profiles().to_vec();
     let mut state = DashboardState::new(profiles, config, cached);
+    state.update_reset_events(collector.load_reset_events());
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -3374,6 +5125,18 @@ pub fn run_live_tui(collector: &Arc<QuotaCollector>, config: AppConfig) -> io::R
     loop {
         while let Ok(results) = quota_rx.try_recv() {
             state.update_quota_snapshots(results);
+            let new_events = collector.drain_new_reset_events();
+            state.update_reset_events(collector.load_reset_events());
+            if let Some(toast) = build_reset_burst_alert(
+                &new_events,
+                &state.cached_global_clusters,
+                state.profiles.len(),
+            ) {
+                state.toast = Some(toast);
+                let mut bell_out = io::stdout();
+                let _ = bell_out.write_all(b"\x07");
+                let _ = bell_out.flush();
+            }
             state.last_sync_epoch = now_epoch_secs();
             state.next_poll_epoch = state.last_sync_epoch + state.config.poll_interval as f64;
             state.is_syncing = quota_sync_flag.load(Ordering::SeqCst);
@@ -3391,11 +5154,10 @@ pub fn run_live_tui(collector: &Arc<QuotaCollector>, config: AppConfig) -> io::R
         if now_sec != last_draw_sec {
             needs_redraw = true;
         }
-        if state
-            .toast
-            .as_ref()
-            .is_some_and(|(_, ts)| ts.elapsed() >= Duration::from_secs(3))
-        {
+        if state.refresh_reset_caches_if_stale(now) {
+            needs_redraw = true;
+        }
+        if state.toast.as_ref().is_some_and(ToastMessage::is_expired) {
             state.toast = None;
             needs_redraw = true;
         }
@@ -3468,10 +5230,7 @@ pub fn run_live_tui(collector: &Arc<QuotaCollector>, config: AppConfig) -> io::R
                         KeyAction::Quit => break,
                         KeyAction::RefreshQuota => {
                             if state.is_syncing {
-                                state.toast = Some((
-                                    "Syncing data, please wait...".to_string(),
-                                    Instant::now(),
-                                ));
+                                state.set_info_toast("Syncing data, please wait...");
                             } else if spawn_sync_worker(
                                 collector,
                                 &quota_sync_flag,
@@ -3479,6 +5238,7 @@ pub fn run_live_tui(collector: &Arc<QuotaCollector>, config: AppConfig) -> io::R
                                 false,
                             ) {
                                 state.is_syncing = true;
+                                state.set_info_toast("Refreshing quota...");
                             }
                         }
                         KeyAction::RefreshAnalytics => {
@@ -3490,10 +5250,7 @@ pub fn run_live_tui(collector: &Arc<QuotaCollector>, config: AppConfig) -> io::R
                                 &analytics_tx,
                             ) {
                                 state.analytics_syncing = true;
-                                state.toast = Some((
-                                    "Refreshing local telemetry...".to_string(),
-                                    Instant::now(),
-                                ));
+                                state.set_info_toast("Refreshing local telemetry...");
                             }
                         }
                     }
@@ -3504,4 +5261,1186 @@ pub fn run_live_tui(collector: &Arc<QuotaCollector>, config: AppConfig) -> io::R
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::GroupQuota;
+    use crate::resets::RESET_EVENTS_SCHEMA_VERSION;
+    use ratatui::backend::TestBackend;
+
+    fn sample_profiles() -> Vec<ProfileSpec> {
+        vec![
+            ProfileSpec {
+                id: "work".to_string(),
+                label: "Work".to_string(),
+                command_hint: "agy-work".to_string(),
+                mode: "host".to_string(),
+                home_dir: "/tmp/work".to_string(),
+                container: None,
+            },
+            ProfileSpec {
+                id: "pro".to_string(),
+                label: "Pro".to_string(),
+                command_hint: "agy-pro".to_string(),
+                mode: "isolated_home".to_string(),
+                home_dir: "/tmp/pro".to_string(),
+                container: None,
+            },
+            ProfileSpec {
+                id: "alt".to_string(),
+                label: "Alt".to_string(),
+                command_hint: "agy-alt".to_string(),
+                mode: "isolated_home".to_string(),
+                home_dir: "/tmp/alt".to_string(),
+                container: None,
+            },
+        ]
+    }
+
+    fn sample_snapshot(profile_id: &str, label: &str, now: f64) -> AccountSnapshot {
+        AccountSnapshot {
+            profile_id: profile_id.to_string(),
+            label: label.to_string(),
+            command_hint: format!("agy-{profile_id}"),
+            mode: "isolated_home".to_string(),
+            ok: true,
+            fetched_at_epoch: now,
+            groups: vec![
+                GroupQuota {
+                    name: "Gemini Models".to_string(),
+                    buckets: vec![
+                        BucketQuota {
+                            id: "g-5h".to_string(),
+                            name: "5h Limit".to_string(),
+                            window: "5h".to_string(),
+                            remaining_fraction: 1.0,
+                            reset_time_iso: String::new(),
+                            reset_epoch: Some(now + 10_800.0),
+                        },
+                        BucketQuota {
+                            id: "g-wk".to_string(),
+                            name: "Weekly Limit".to_string(),
+                            window: "weekly".to_string(),
+                            remaining_fraction: 0.99,
+                            reset_time_iso: String::new(),
+                            reset_epoch: Some(now + 4.0 * 86_400.0 + 18.0 * 3_600.0 + 22.0 * 60.0),
+                        },
+                    ],
+                },
+                GroupQuota {
+                    name: "Gemini 4 Argon".to_string(),
+                    buckets: vec![BucketQuota {
+                        id: "a-wk".to_string(),
+                        name: "Weekly Limit".to_string(),
+                        window: "weekly".to_string(),
+                        remaining_fraction: 0.88,
+                        reset_time_iso: String::new(),
+                        reset_epoch: Some(now + 4.0 * 86_400.0 + 18.0 * 3_600.0 + 22.0 * 60.0),
+                    }],
+                },
+            ],
+            error: String::new(),
+            recent_sessions: Vec::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_reset(
+        id: &str,
+        kind: ResetKind,
+        profile_id: &str,
+        label: &str,
+        group_name: &str,
+        bucket_id: &str,
+        window: &str,
+        prev_frac: f64,
+        new_frac: f64,
+        prev_reset: Option<f64>,
+        new_reset: Option<f64>,
+        prev_fetched: f64,
+        detected_at: f64,
+    ) -> ResetEvent {
+        ResetEvent {
+            schema_version: RESET_EVENTS_SCHEMA_VERSION,
+            event_id: id.to_string(),
+            kind,
+            profile_id: profile_id.to_string(),
+            label: label.to_string(),
+            group_name: group_name.to_string(),
+            bucket_id: bucket_id.to_string(),
+            window: window.to_string(),
+            prev_fraction: prev_frac,
+            new_fraction: new_frac,
+            prev_reset_epoch: prev_reset,
+            new_reset_epoch: new_reset,
+            prev_fetched_at_epoch: prev_fetched,
+            detected_at_epoch: detected_at,
+        }
+    }
+
+    fn buffer_to_lines(term: &Terminal<TestBackend>) -> Vec<String> {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                let mut line = String::with_capacity(buf.area.width as usize);
+                for x in 0..buf.area.width {
+                    if let Some(cell) = buf.cell((x, y)) {
+                        line.push_str(cell.symbol());
+                    }
+                }
+                line
+            })
+            .collect()
+    }
+
+    fn render_to_string(state: &DashboardState, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut term = Terminal::new(backend).expect("create test terminal");
+        term.draw(|frame| render_dashboard(frame, state))
+            .expect("draw dashboard");
+        buffer_to_lines(&term).join("\n")
+    }
+
+    fn line_to_string(line: &Line<'_>) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    fn sample_mixed_events(now: f64) -> Vec<ResetEvent> {
+        vec![
+            make_reset(
+                "rst-global-1",
+                ResetKind::Early,
+                "work",
+                "Work",
+                "Gemini Models",
+                "g-wk",
+                "weekly",
+                0.18,
+                0.99,
+                Some(now + 3.0 * 86_400.0),
+                Some(now + 7.0 * 86_400.0),
+                now - 5.0 * 3_600.0 - 17.0 * 60.0 - 2.0 * 3_600.0,
+                now - 2.0 * 3_600.0,
+            ),
+            make_reset(
+                "rst-global-2",
+                ResetKind::Early,
+                "pro",
+                "Pro",
+                "Gemini Models",
+                "g-wk",
+                "weekly",
+                0.22,
+                1.0,
+                Some(now + 2.0 * 86_400.0),
+                Some(now + 7.0 * 86_400.0),
+                now - 2.0 * 3_600.0 - 180.0,
+                now - 2.0 * 3_600.0 + 300.0,
+            ),
+            make_reset(
+                "rst-early-solo",
+                ResetKind::Early,
+                "work",
+                "Work",
+                "Gemini 4 Argon",
+                "a-wk",
+                "weekly",
+                0.12,
+                0.99,
+                Some(now + 3.0 * 86_400.0),
+                Some(now + 7.0 * 86_400.0),
+                now - 3.0 * 3_600.0 - 120.0,
+                now - 3.0 * 3_600.0,
+            ),
+            make_reset(
+                "rst-sched-wk",
+                ResetKind::Scheduled,
+                "alt",
+                "Alt",
+                "Claude & GPT",
+                "c-wk",
+                "weekly",
+                0.10,
+                1.0,
+                Some(now - 5.0 * 3_600.0 - 60.0),
+                Some(now + 7.0 * 86_400.0),
+                now - 5.0 * 3_600.0 - 120.0,
+                now - 5.0 * 3_600.0,
+            ),
+            make_reset(
+                "rst-sched-5h",
+                ResetKind::Scheduled,
+                "work",
+                "Work",
+                "Gemini Models",
+                "g-5h",
+                "5h",
+                0.35,
+                1.0,
+                Some(now - 4.0 * 3_600.0 - 60.0),
+                Some(now + 3_600.0),
+                now - 4.0 * 3_600.0 - 120.0,
+                now - 4.0 * 3_600.0,
+            ),
+            make_reset(
+                "rst-shift",
+                ResetKind::Shift,
+                "work",
+                "Work",
+                "Gemini 4 Argon",
+                "a-wk",
+                "weekly",
+                0.44,
+                0.44,
+                Some(now + 2.0 * 86_400.0),
+                Some(now + 6.0 * 86_400.0),
+                now - 1_800.0 - 120.0,
+                now - 1_800.0,
+            ),
+        ]
+    }
+
+    #[test]
+    fn test_resets_tab_renders_empty_filtered_and_populated_sizes() {
+        let now = now_epoch_secs();
+        let profiles = sample_profiles();
+
+        // 1. Empty store
+        let mut state = DashboardState::new(profiles.clone(), AppConfig::default(), Vec::new());
+        state.set_tab(TuiTab::Resets);
+        for (w, h) in [(80, 24), (120, 36), (160, 45)] {
+            let out = render_to_string(&state, w, h);
+            assert!(
+                out.contains("No quota resets recorded yet"),
+                "missing empty store message at {w}x{h}: {out}"
+            );
+            assert!(
+                out.contains("baseline seeded"),
+                "missing baseline seeded hint at {w}x{h}"
+            );
+        }
+
+        // 2. Populated store across 80x24, 120x36, 160x45
+        state.update_reset_events_at(sample_mixed_events(now), now);
+        // Explicitly select the global early event that also has gap >15m and ~99% auto-prime.
+        let global_pos = state
+            .cached_reset_indices
+            .iter()
+            .position(|&i| state.reset_events[i].event_id == "rst-global-1")
+            .expect("rst-global-1 row present");
+        state.resets_selected_idx = global_pos;
+        for (w, h) in [(80, 24), (120, 36), (160, 45)] {
+            let out = render_to_string(&state, w, h);
+            assert!(out.contains("GLOBAL 2/3"), "missing GLOBAL 2/3 at {w}x{h}: {out}");
+            assert!(out.contains("EARLY"), "missing EARLY at {w}x{h}");
+            assert!(out.contains("SCHED"), "missing SCHED at {w}x{h}");
+            assert!(out.contains("SHIFT"), "missing SHIFT at {w}x{h}");
+            assert!(out.contains("DETECTION WINDOW"), "missing DETECTION WINDOW at {w}x{h}");
+            assert!(out.contains("QUOTA CHANGE"), "missing QUOTA CHANGE at {w}x{h}");
+            assert!(out.contains("RESET SCHEDULE"), "missing RESET SCHEDULE at {w}x{h}");
+            assert!(out.contains("CORRELATION"), "missing CORRELATION at {w}x{h}");
+            assert!(out.contains("NOTES"), "missing NOTES at {w}x{h}");
+            assert!(
+                out.contains("offline/poll gap"),
+                "missing gap >15m warning note at {w}x{h}"
+            );
+            assert!(
+                out.contains("auto-priming"),
+                "missing ~99% auto-prime note at {w}x{h}"
+            );
+        }
+
+        // Select SHIFT row and verify shift note renders (strip box border glyphs between wrapped lines).
+        let shift_pos = state
+            .cached_reset_indices
+            .iter()
+            .position(|&i| state.reset_events[i].kind == ResetKind::Shift)
+            .expect("shift row present");
+        state.resets_selected_idx = shift_pos;
+        let shift_out = render_to_string(&state, 120, 36);
+        let shift_flat = shift_out
+            .replace('│', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            shift_flat.contains("Schedule shifted without quota recovery. No alert sent."),
+            "missing shift note: {shift_out}"
+        );
+
+        // Filtered empty state also clamps resets_selected_idx to 0.
+        state.resets_selected_idx = 5;
+        state.analytics_profile_filter = Some("nonexistent".to_string());
+        state.recompute_reset_caches(now);
+        assert_eq!(state.resets_selected_idx, 0);
+        let filtered_out = render_to_string(&state, 100, 28);
+        assert!(
+            filtered_out.contains("No resets match current filter"),
+            "missing filtered empty message: {filtered_out}"
+        );
+    }
+
+    #[test]
+    fn test_resets_tab_renders_cleanly_across_all_seven_themes() {
+        let now = now_epoch_secs();
+        assert_eq!(ALLOWED_THEMES.len(), 7);
+        for theme in ALLOWED_THEMES {
+            let mut cfg = AppConfig::default();
+            cfg.theme = (*theme).to_string();
+            let mut state = DashboardState::new(sample_profiles(), cfg, Vec::new());
+            state.update_reset_events_at(sample_mixed_events(now), now);
+            state.set_tab(TuiTab::Resets);
+            let out = render_to_string(&state, 120, 36);
+            assert!(
+                out.contains("RESETS (6)"),
+                "theme {theme} failed to render KPI title"
+            );
+            assert!(
+                out.contains("GLOBAL 2/3"),
+                "theme {theme} failed to render GLOBAL badge"
+            );
+        }
+    }
+
+    #[test]
+    fn test_narrow_80col_header_fits_all_four_tabs_and_badges() {
+        let now = now_epoch_secs();
+        let mut state = DashboardState::new(sample_profiles(), AppConfig::default(), Vec::new());
+        state.cached_live_count = 3;
+        state.update_reset_events_at(
+            vec![
+                make_reset(
+                    "e1",
+                    ResetKind::Early,
+                    "work",
+                    "Work",
+                    "Gemini Models",
+                    "g-wk",
+                    "weekly",
+                    0.2,
+                    1.0,
+                    Some(now + 86_400.0),
+                    Some(now + 7.0 * 86_400.0),
+                    now - 180.0,
+                    now - 60.0,
+                ),
+                make_reset(
+                    "e2",
+                    ResetKind::Early,
+                    "alt",
+                    "Alt",
+                    "Gemini 4 Argon",
+                    "a-wk",
+                    "weekly",
+                    0.1,
+                    0.99,
+                    Some(now + 86_400.0),
+                    Some(now + 7.0 * 86_400.0),
+                    now - 180.0,
+                    now - 120.0,
+                ),
+            ],
+            now,
+        );
+        assert_eq!(state.cached_early_24h_count, 2);
+
+        let backend = TestBackend::new(80, 24);
+        let mut term = Terminal::new(backend).expect("create terminal");
+        term.draw(|f| render_dashboard(f, &state))
+            .expect("draw dashboard");
+        let lines = buffer_to_lines(&term);
+        let header = &lines[0];
+        assert!(header.contains(" AGY "), "expected compact brand: {header:?}");
+        assert!(header.contains("Quota"), "header clipped Quota: {header:?}");
+        assert!(
+            header.contains("Analytics"),
+            "header clipped Analytics: {header:?}"
+        );
+        assert!(
+            header.contains("Sessions (3)"),
+            "header clipped Sessions (3): {header:?}"
+        );
+        assert!(
+            header.contains("Resets (2)"),
+            "header clipped Resets (2): {header:?}"
+        );
+        assert!(
+            header.contains("tokyo-night"),
+            "short theme name fits dynamically at 80 cols: {header:?}"
+        );
+        assert!(header.contains(':'), "narrow header missing clock: {header:?}");
+
+        // Long theme name drops theme text cleanly at 80 cols so tabs/badges never clip.
+        state.config.theme = "github-light-high-contrast".to_string();
+        let backend_long = TestBackend::new(80, 24);
+        let mut term_long = Terminal::new(backend_long).expect("create terminal");
+        term_long
+            .draw(|f| render_dashboard(f, &state))
+            .expect("draw dashboard");
+        let long_header = &buffer_to_lines(&term_long)[0];
+        assert!(long_header.contains(" AGY "), "expected compact brand: {long_header:?}");
+        assert!(long_header.contains("Quota"), "header clipped Quota: {long_header:?}");
+        assert!(
+            long_header.contains("Analytics"),
+            "header clipped Analytics: {long_header:?}"
+        );
+        assert!(
+            long_header.contains("Sessions (3)"),
+            "header clipped Sessions (3): {long_header:?}"
+        );
+        assert!(
+            long_header.contains("Resets (2)"),
+            "header clipped Resets (2): {long_header:?}"
+        );
+        assert!(
+            !long_header.contains("github-light-high-contrast"),
+            "long theme should drop at 80 cols: {long_header:?}"
+        );
+        assert!(long_header.contains(':'), "narrow header missing clock: {long_header:?}");
+    }
+
+    #[test]
+    fn test_quota_inline_cue_breakpoints_stay_single_line() {
+        let now = now_epoch_secs();
+        let pal = palette_for_theme("tokyo-night");
+        let bucket = BucketQuota {
+            id: "a-wk".to_string(),
+            name: "Weekly Limit".to_string(),
+            window: "weekly".to_string(),
+            remaining_fraction: 0.99,
+            reset_time_iso: String::new(),
+            reset_epoch: Some(now + 4.0 * 86_400.0 + 18.0 * 3_600.0 + 22.0 * 60.0),
+        };
+        let early = make_reset(
+            "e1",
+            ResetKind::Early,
+            "work",
+            "Work",
+            "Gemini 4 Argon",
+            "a-wk",
+            "weekly",
+            0.18,
+            0.99,
+            Some(now + 3.0 * 86_400.0),
+            bucket.reset_epoch,
+            now - 7_500.0,
+            now - 7_200.0,
+        );
+
+        for (inner_w, expect_sub) in [
+            (30usize, "E:2h"),
+            (38usize, "EARLY 2h"),
+            (46usize, "EARLY 2h"),
+            (62usize, "Reset 2h ago (EARLY)"),
+        ] {
+            let line = build_reset_line(&bucket, now, inner_w, Some(&early), false, None, &pal);
+            let txt = line_to_string(&line);
+            assert!(
+                txt.contains(expect_sub),
+                "inner_w={inner_w}: expected {expect_sub:?} in {txt:?}"
+            );
+            assert!(
+                txt.chars().count() <= inner_w,
+                "inner_w={inner_w}: line wrapped ({} > {inner_w}): {txt:?}",
+                txt.chars().count()
+            );
+        }
+
+        // GLOBAL cue check at narrow and wide widths
+        for (inner_w, expect_sub) in [(30usize, "G:2h"), (38usize, "GLOBAL 2h"), (62usize, "(GLOBAL)")]
+        {
+            let line = build_reset_line(&bucket, now, inner_w, Some(&early), true, None, &pal);
+            let txt = line_to_string(&line);
+            assert!(
+                txt.contains(expect_sub),
+                "GLOBAL inner_w={inner_w}: expected {expect_sub:?} in {txt:?}"
+            );
+            assert!(
+                txt.chars().count() <= inner_w,
+                "GLOBAL inner_w={inner_w}: line wrapped ({} > {inner_w}): {txt:?}",
+                txt.chars().count()
+            );
+        }
+
+        // Ready (5h) with EARLY cue
+        let b5 = BucketQuota {
+            id: "g-5h".to_string(),
+            name: "5h Limit".to_string(),
+            window: "5h".to_string(),
+            remaining_fraction: 1.0,
+            reset_time_iso: String::new(),
+            reset_epoch: Some(now + 10_000.0),
+        };
+        let ready_wide = line_to_string(&build_reset_line(&b5, now, 62, Some(&early), false, None, &pal));
+        assert!(ready_wide.contains("Ready (5h) · Reset 2h ago (EARLY)"));
+        let ready_narrow = line_to_string(&build_reset_line(&b5, now, 38, Some(&early), false, None, &pal));
+        assert!(ready_narrow.contains("Ready (5h) · EARLY 2h"));
+    }
+
+    #[test]
+    fn test_newer_shift_does_not_mask_earlier_48h_early_cue_on_quota_tab() {
+        let now = now_epoch_secs();
+        let profiles = vec![sample_profiles()[0].clone()];
+        let snap = sample_snapshot("work", "Work", now);
+        let mut state = DashboardState::new(profiles, AppConfig::default(), vec![snap]);
+
+        let early = make_reset(
+            "early-1",
+            ResetKind::Early,
+            "work",
+            "Work",
+            "Gemini 4 Argon",
+            "a-wk",
+            "weekly",
+            0.18,
+            0.99,
+            Some(now + 3.0 * 86_400.0),
+            Some(now + 4.0 * 86_400.0),
+            now - 10_000.0,
+            now - 7_200.0,
+        );
+        let newer_shift = make_reset(
+            "shift-2",
+            ResetKind::Shift,
+            "work",
+            "Work",
+            "Gemini 4 Argon",
+            "a-wk",
+            "weekly",
+            0.88,
+            0.88,
+            Some(now + 4.0 * 86_400.0),
+            Some(now + 5.0 * 86_400.0),
+            now - 1_200.0,
+            now - 600.0,
+        );
+        state.update_reset_events_at(vec![newer_shift, early], now);
+
+        let key = (
+            "work".to_string(),
+            "Gemini 4 Argon".to_string(),
+            "a-wk".to_string(),
+        );
+        assert_eq!(
+            state.cached_bucket_resets_48h.get(&key).map(|e| e.kind),
+            Some(ResetKind::Early)
+        );
+
+        let out = render_to_string(&state, 120, 36);
+        assert!(out.contains("EARLY"), "expected EARLY cue on Quota tab: {out}");
+        assert!(
+            out.contains("EARLY: 1 (24h)"),
+            "expected Quota header banner badge: {out}"
+        );
+    }
+
+    #[test]
+    fn test_toast_ttls_burst_formatting_and_shift_silence() {
+        let now = 1_700_000_000.0;
+        assert_eq!(ToastKind::Info.default_ttl(), Duration::from_secs(3));
+        assert_eq!(ToastKind::ResetScheduled.default_ttl(), Duration::from_secs(6));
+        assert_eq!(ToastKind::ResetEarly.default_ttl(), Duration::from_secs(8));
+        assert_eq!(ToastKind::ResetGlobal.default_ttl(), Duration::from_secs(8));
+
+        let empty_clusters = BTreeMap::new();
+        let shift = make_reset(
+            "sh1",
+            ResetKind::Shift,
+            "work",
+            "Work",
+            "Gemini 4 Argon",
+            "a-wk",
+            "weekly",
+            0.5,
+            0.5,
+            Some(now + 86_400.0),
+            Some(now + 2.0 * 86_400.0),
+            now - 120.0,
+            now,
+        );
+        let sched_5h = make_reset(
+            "s5",
+            ResetKind::Scheduled,
+            "work",
+            "Work",
+            "Gemini Models",
+            "g-5h",
+            "5h",
+            0.4,
+            1.0,
+            Some(now - 60.0),
+            Some(now + 18_000.0),
+            now - 120.0,
+            now,
+        );
+        assert!(build_reset_burst_alert(&[shift, sched_5h], &empty_clusters, 3).is_none());
+
+        // Single SCHED (wk)
+        let sched_wk = make_reset(
+            "swk",
+            ResetKind::Scheduled,
+            "work",
+            "Work",
+            "Claude & GPT",
+            "c-wk",
+            "weekly",
+            0.12,
+            1.0,
+            Some(now - 60.0),
+            Some(now + 7.0 * 86_400.0),
+            now - 120.0,
+            now,
+        );
+        let a_sched = build_reset_burst_alert(&[sched_wk], &empty_clusters, 3)
+            .expect("weekly scheduled alert");
+        assert_eq!(a_sched.kind, ToastKind::ResetScheduled);
+        assert!(a_sched.text.contains("Weekly reset:"));
+        assert!(a_sched.text.chars().count() <= TOAST_MAX_CHARS);
+
+        // Single EARLY with long label still capped <= 72 chars
+        let e1 = make_reset(
+            "e1",
+            ResetKind::Early,
+            "work",
+            "Work Very Long Account Profile Name For Truncation Check",
+            "Gemini 4 Argon",
+            "a-wk",
+            "weekly",
+            0.18,
+            0.99,
+            Some(now + 3.0 * 86_400.0),
+            Some(now + 7.0 * 86_400.0),
+            now - 120.0,
+            now,
+        );
+        let a_early = build_reset_burst_alert(&[e1], &empty_clusters, 3).expect("early alert");
+        assert_eq!(a_early.kind, ToastKind::ResetEarly);
+        assert!(a_early.text.starts_with("[ EARLY RESET ] "));
+        assert!(a_early.text.chars().count() <= TOAST_MAX_CHARS);
+
+        // Multi-bucket single profile burst
+        let eb1 = make_reset(
+            "eb1",
+            ResetKind::Early,
+            "work",
+            "Work",
+            "Gemini 4 Argon",
+            "a-wk",
+            "weekly",
+            0.18,
+            0.99,
+            Some(now + 3.0 * 86_400.0),
+            Some(now + 7.0 * 86_400.0),
+            now - 120.0,
+            now,
+        );
+        let eb2 = make_reset(
+            "eb2",
+            ResetKind::Early,
+            "work",
+            "Work",
+            "Gemini Models",
+            "g-wk",
+            "weekly",
+            0.25,
+            1.0,
+            Some(now + 2.0 * 86_400.0),
+            Some(now + 7.0 * 86_400.0),
+            now - 120.0,
+            now,
+        );
+        let a_burst_single =
+            build_reset_burst_alert(&[eb1.clone(), eb2.clone()], &empty_clusters, 3)
+                .expect("single profile burst");
+        assert_eq!(a_burst_single.kind, ToastKind::ResetEarly);
+        assert!(a_burst_single.text.contains("2 buckets reset on Work"));
+        assert!(a_burst_single.text.chars().count() <= TOAST_MAX_CHARS);
+
+        // Multi-profile GLOBAL burst
+        let eg = make_reset(
+            "eg",
+            ResetKind::Early,
+            "pro",
+            "Pro",
+            "Gemini Models",
+            "g-wk",
+            "weekly",
+            0.20,
+            1.0,
+            Some(now + 2.0 * 86_400.0),
+            Some(now + 7.0 * 86_400.0),
+            now - 120.0,
+            now + 60.0,
+        );
+        let clusters = correlate_global_resets(&[eb2.clone(), eg.clone()], 3);
+        let a_global = build_reset_burst_alert(&[eb1, eb2, eg], &clusters, 3)
+            .expect("global burst");
+        assert_eq!(a_global.kind, ToastKind::ResetGlobal);
+        assert!(a_global.text.contains("GLOBAL (2/3): 3 buckets reset"));
+        assert!(a_global.text.contains("F4 Resets"));
+        assert!(a_global.text.chars().count() <= TOAST_MAX_CHARS);
+
+        // Footer replaces key hints for alert toast even on wide terminal, with clean spacing.
+        let mut state = DashboardState::new(sample_profiles(), AppConfig::default(), Vec::new());
+        state.toast = Some(a_global);
+        let rendered = render_to_string(&state, 120, 24);
+        assert!(rendered.contains(" GLOBAL (2/3)  3 buckets reset"));
+        assert!(!rendered.contains(" :"));
+        assert!(!rendered.contains("Select"));
+
+        // Mixed [EARLY, SCHED(wk)] burst labels both kinds accurately.
+        let swk_mix = make_reset(
+            "swk-mix",
+            ResetKind::Scheduled,
+            "work",
+            "Work",
+            "Claude & GPT",
+            "c-wk",
+            "weekly",
+            0.12,
+            1.0,
+            Some(now - 60.0),
+            Some(now + 7.0 * 86_400.0),
+            now - 120.0,
+            now,
+        );
+        let emix = make_reset(
+            "emix",
+            ResetKind::Early,
+            "work",
+            "Work",
+            "Gemini 4 Argon",
+            "a-wk",
+            "weekly",
+            0.18,
+            0.99,
+            Some(now + 3.0 * 86_400.0),
+            Some(now + 7.0 * 86_400.0),
+            now - 120.0,
+            now,
+        );
+        let a_mix = build_reset_burst_alert(&[emix, swk_mix], &empty_clusters, 3)
+            .expect("mixed burst alert");
+        assert_eq!(a_mix.kind, ToastKind::ResetEarly);
+        assert!(
+            a_mix.text.contains("EARLY + wk: 1 early, 1 wk"),
+            "unexpected mixed text: {}",
+            a_mix.text
+        );
+        assert!(a_mix.text.chars().count() <= TOAST_MAX_CHARS);
+        let pal = palette_for_theme("tokyo-night");
+        let mix_rendered: String = build_toast_spans(&a_mix, &pal)
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(mix_rendered.contains(" EARLY + wk  1 early, 1 wk"));
+
+        // set_info_toast must not overwrite an unexpired EARLY/GLOBAL toast.
+        state.set_info_toast("Syncing data, please wait...");
+        assert_eq!(
+            state.toast.as_ref().map(|t| t.kind),
+            Some(ToastKind::ResetGlobal)
+        );
+        assert!(state
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text.contains("GLOBAL (2/3)")));
+
+        // ResetScheduled toast replaces footer hints at 120 cols when hints + toast > width.
+        let mut sched_state =
+            DashboardState::new(sample_profiles(), AppConfig::default(), Vec::new());
+        sched_state.set_tab(TuiTab::Quota);
+        sched_state.toast = Some(a_sched);
+        let sched_out = render_to_string(&sched_state, 120, 24);
+        assert!(
+            sched_out.contains("Weekly reset: Work · Claude & GPT"),
+            "scheduled toast clipped at 120 cols: {sched_out}"
+        );
+        assert!(!sched_out.contains("Select"));
+    }
+
+    #[test]
+    fn test_ux_audit_header_banner_card_title_and_resets_breakpoints() {
+        let now = now_epoch_secs();
+
+        // 1. 100-col header with longest theme name + Sessions (9) + Resets (4) must not clip.
+        let mut cfg = AppConfig::default();
+        cfg.theme = "github-light-high-contrast".to_string();
+        let profiles = sample_profiles();
+        let mut state = DashboardState::new(
+            profiles.clone(),
+            cfg,
+            vec![sample_snapshot("work", "Work Account", now)],
+        );
+        state.cached_live_count = 9;
+        let global_pair = vec![
+            make_reset(
+                "g1",
+                ResetKind::Early,
+                "work",
+                "Work Account",
+                "Gemini Models",
+                "g-wk",
+                "weekly",
+                0.2,
+                0.99,
+                Some(now + 2.0 * 86_400.0),
+                Some(now + 7.0 * 86_400.0),
+                now - 10_000.0,
+                now - 3_600.0,
+            ),
+            make_reset(
+                "g2",
+                ResetKind::Early,
+                "pro",
+                "Pro",
+                "Gemini Models",
+                "g-wk",
+                "weekly",
+                0.2,
+                1.0,
+                Some(now + 2.0 * 86_400.0),
+                Some(now + 7.0 * 86_400.0),
+                now - 4_000.0,
+                now - 3_500.0,
+            ),
+            make_reset(
+                "g3",
+                ResetKind::Early,
+                "alt",
+                "Alt",
+                "Gemini 4 Argon",
+                "a-wk",
+                "weekly",
+                0.2,
+                1.0,
+                Some(now + 2.0 * 86_400.0),
+                Some(now + 7.0 * 86_400.0),
+                now - 3_000.0,
+                now - 2_800.0,
+            ),
+            make_reset(
+                "g4",
+                ResetKind::Early,
+                "work",
+                "Work Account",
+                "Gemini 4 Argon",
+                "a-wk",
+                "weekly",
+                0.2,
+                0.99,
+                Some(now + 2.0 * 86_400.0),
+                Some(now + 7.0 * 86_400.0),
+                now - 2_000.0,
+                now - 1_800.0,
+            ),
+        ];
+        state.update_reset_events_at(global_pair, now);
+        assert_eq!(state.cached_early_24h_count, 4);
+
+        for w in [80u16, 99, 100, 112, 120, 160] {
+            let backend = TestBackend::new(w, 28);
+            let mut term = Terminal::new(backend).expect("create terminal");
+            term.draw(|f| render_dashboard(f, &state)).expect("draw");
+            let hdr = &buffer_to_lines(&term)[0];
+            assert!(
+                hdr.contains("Quota")
+                    && hdr.contains("Analytics")
+                    && hdr.contains("Sessions (9)")
+                    && hdr.contains("Resets (4)")
+                    && hdr.contains(':'),
+                "w={w}: header clipped: {hdr:?}"
+            );
+            if w >= 94 {
+                assert!(
+                    hdr.contains("github-light-high-contrast"),
+                    "w={w}: expected theme name to fit dynamically: {hdr:?}"
+                );
+            } else {
+                assert!(
+                    !hdr.contains("github-light-high-contrast"),
+                    "w={w}: expected long theme to omit at {w} cols: {hdr:?}"
+                );
+            }
+        }
+
+        // 2. Quota banner 24h badge visible at 80, 100, 120, 160 cols.
+        for (w, expect_badge) in [
+            (80u16, "EARLY:4"),
+            (100, "GLOBAL: 2/3 (24h)"),
+            (120, "GLOBAL: 2/3 (24h)"),
+            (160, "GLOBAL: 2/3 (24h)"),
+        ] {
+            let out = render_to_string(&state, w, 28);
+            assert!(
+                out.contains(expect_badge),
+                "w={w}: missing banner badge {expect_badge:?}: {out}"
+            );
+        }
+
+        // 3. Quota card title keeps GLOBAL badge visible at 36, 40, 42 cols even while syncing.
+        let pal = palette_for_theme("tokyo-night");
+        let snap = sample_snapshot("work", "Work Account Long Name", now);
+        for card_w in [36u16, 40, 42] {
+            let backend = TestBackend::new(card_w, 12);
+            let mut t = Terminal::new(backend).expect("create card term");
+            let badge_val = Some(GlobalClusterInfo {
+                distinct_profiles: 2,
+                total_profiles: 3,
+            });
+            t.draw(|f| {
+                render_account_card(
+                    f,
+                    Rect::new(0, 0, card_w, 12),
+                    1,
+                    &profiles[0],
+                    Some(&snap),
+                    None,
+                    Some(&badge_val),
+                    &state.cached_global_clusters,
+                    &state.cached_bucket_resets_48h,
+                    &state.cached_bucket_sched_wk_48h,
+                    now,
+                    false,
+                    true,
+                    true,
+                    true,
+                    0,
+                    &pal,
+                );
+            })
+            .expect("draw card");
+            let title_row = buffer_to_lines(&t)[0].clone();
+            assert!(
+                title_row.contains("GLOBAL"),
+                "card_w={card_w}: GLOBAL clipped in title: {title_row:?}"
+            );
+        }
+
+        // 4. Resets tab at 100x30 (vertical, NOTES not clipped) and 110x32 (horizontal, Gap visible).
+        state.set_tab(TuiTab::Resets);
+        let out_100 = render_to_string(&state, 100, 30);
+        assert!(out_100.contains("NOTES"), "100x30 vertical clipped NOTES: {out_100}");
+        let out_110 = render_to_string(&state, 110, 32);
+        assert!(out_110.contains("Gap"), "110x32 horizontal missing Gap: {out_110}");
+        assert!(out_110.contains("[/]"), "Resets footer should use [/] Tab: {out_110}");
+
+        // 5. 80x24 narrow detail header with long profile_id keeps NOTES visible.
+        let mut long_pid_events = sample_mixed_events(now);
+        long_pid_events.push(make_reset(
+            "long-pid-ev",
+            ResetKind::Early,
+            "very-long-profile-identifier-12345",
+            "Very Long Profile Label",
+            "Gemini 4 Argon",
+            "a-wk",
+            "weekly",
+            0.12,
+            0.99,
+            Some(now + 2.0 * 86_400.0),
+            Some(now + 7.0 * 86_400.0),
+            now - 10_000.0,
+            now + 60.0,
+        ));
+        state.update_reset_events_at(long_pid_events, now + 60.0);
+        state.resets_selected_idx = 0;
+        let out_80 = render_to_string(&state, 80, 24);
+        assert!(out_80.contains("NOTES:"), "80x24 long profile_id clipped NOTES: {out_80}");
+
+        // 6. Narrow bucket_w=15 uses compact group names without awkward ellipsis.
+        assert_eq!(format_bucket_compact("Gemini 4 Argon", "weekly", 15), "Argon (wk)");
+        assert_eq!(format_bucket_compact("Claude & GPT", "weekly", 15), "Claude (wk)");
+        assert_eq!(format_bucket_compact("Gemini Models", "5h", 15), "Gemini (5h)");
+
+        // 7. build_reset_line handles "Resetting..." at inner_w=28..30 and plain line at 34.
+        let due_bucket = BucketQuota {
+            id: "a-wk".to_string(),
+            name: "Weekly Limit".to_string(),
+            window: "weekly".to_string(),
+            remaining_fraction: 0.5,
+            reset_time_iso: String::new(),
+            reset_epoch: Some(now - 5.0),
+        };
+        let early_due = make_reset(
+            "edue",
+            ResetKind::Early,
+            "work",
+            "Work",
+            "Gemini 4 Argon",
+            "a-wk",
+            "weekly",
+            0.1,
+            0.5,
+            Some(now + 86_400.0),
+            Some(now - 5.0),
+            now - 120.0,
+            now - 10.0,
+        );
+        for inner_w in [28usize, 30] {
+            let txt = line_to_string(&build_reset_line(
+                &due_bucket,
+                now,
+                inner_w,
+                Some(&early_due),
+                true,
+                None,
+                &pal,
+            ));
+            assert!(txt.contains("Due"), "expected Due at inner_w={inner_w}: {txt:?}");
+            assert!(
+                txt.chars().count() <= inner_w,
+                "wrapped at inner_w={inner_w}: {txt:?}"
+            );
+        }
+        let plain_bucket = BucketQuota {
+            id: "a-wk".to_string(),
+            name: "Weekly Limit".to_string(),
+            window: "weekly".to_string(),
+            remaining_fraction: 0.5,
+            reset_time_iso: String::new(),
+            reset_epoch: Some(now + 6.0 * 86_400.0 + 23.0 * 3_600.0 + 59.0 * 60.0),
+        };
+        let plain34 = line_to_string(&build_reset_line(&plain_bucket, now, 34, None, false, None, &pal));
+        assert!(plain34.chars().count() <= 34, "plain line wrapped at 34: {plain34:?}");
+
+        // 8. Scroll indicator (pos/total) when events exceed viewport height, plus GLOBAL 10/10 & gap padding.
+        let mut ten_profiles: Vec<ProfileSpec> = (1..=10)
+            .map(|i| ProfileSpec {
+                id: format!("p{i}"),
+                label: format!("P{i}"),
+                command_hint: format!("agy-p{i}"),
+                mode: "isolated_home".to_string(),
+                home_dir: format!("/tmp/p{i}"),
+                container: None,
+            })
+            .collect();
+        let many_events: Vec<ResetEvent> = (1..=10)
+            .map(|i| {
+                make_reset(
+                    &format!("m{i}"),
+                    ResetKind::Early,
+                    &format!("p{i}"),
+                    &format!("P{i}"),
+                    "Gemini Models",
+                    "g-wk",
+                    "weekly",
+                    0.2,
+                    1.0,
+                    Some(now + 3.0 * 86_400.0),
+                    Some(now + 7.0 * 86_400.0),
+                    now - (i as f64) * 60.0 - (10.0 * 86_400.0 + 12.0 * 3_600.0),
+                    now - (i as f64) * 60.0,
+                )
+            })
+            .collect();
+        let mut many_state = DashboardState::new(
+            std::mem::take(&mut ten_profiles),
+            AppConfig::default(),
+            Vec::new(),
+        );
+        many_state.set_tab(TuiTab::Resets);
+        many_state.update_reset_events_at(many_events, now);
+        let many_out = render_to_string(&many_state, 110, 14);
+        assert!(
+            many_out.contains("Reset Events (1/10)"),
+            "missing scroll indicator: {many_out}"
+        );
+        assert!(
+            many_out.contains("GLOBAL 10/10"),
+            "GLOBAL 10/10 truncated: {many_out}"
+        );
+        assert!(
+            many_out.contains("10d12h"),
+            "gap 10d12h missing/truncated: {many_out}"
+        );
+        assert_eq!(format_gap_compact(0.0, 2.0 * 86_400.0 + 3.0 * 3_600.0).0, "2d03h");
+    }
+
+    #[test]
+    fn test_handle_tui_key_resets_tab_navigation_and_filters() {
+        let now = now_epoch_secs();
+        let mut state = DashboardState::new(sample_profiles(), AppConfig::default(), Vec::new());
+        state.update_reset_events_at(sample_mixed_events(now), now);
+        let total = state.cached_reset_indices.len();
+        assert!(total >= 4);
+
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // F4 jumps to Resets; [ and ] cycle across all 4 tabs.
+        assert!(matches!(handle_tui_key(&mut state, press(KeyCode::F(4))), KeyAction::Continue));
+        assert_eq!(state.active_tab, TuiTab::Resets);
+        handle_tui_key(&mut state, press(KeyCode::Char(']')));
+        assert_eq!(state.active_tab, TuiTab::Quota);
+        handle_tui_key(&mut state, press(KeyCode::Char('[')));
+        assert_eq!(state.active_tab, TuiTab::Resets);
+
+        // j/k/G/g movement
+        assert_eq!(state.resets_selected_idx, 0);
+        handle_tui_key(&mut state, press(KeyCode::Char('j')));
+        assert_eq!(state.resets_selected_idx, 1);
+        handle_tui_key(&mut state, press(KeyCode::Char('k')));
+        assert_eq!(state.resets_selected_idx, 0);
+        handle_tui_key(&mut state, press(KeyCode::Char('G')));
+        assert_eq!(state.resets_selected_idx, total - 1);
+        handle_tui_key(&mut state, press(KeyCode::Char('g')));
+        assert_eq!(state.resets_selected_idx, 0);
+
+        // f toggles Early Only (keeps Global + Early, drops Scheduled/Shift)
+        handle_tui_key(&mut state, press(KeyCode::Char('f')));
+        assert!(state.resets_early_only);
+        assert_eq!(state.cached_reset_kpis.early, 3);
+        assert_eq!(state.cached_reset_kpis.scheduled, 0);
+        assert_eq!(state.cached_reset_kpis.shift, 0);
+        assert_eq!(state.cached_reset_kpis.global_clusters, 1);
+
+        // w cycles analytics_window and p cycles analytics_profile_filter
+        assert_eq!(state.analytics_window, TimeWindow::D7);
+        handle_tui_key(&mut state, press(KeyCode::Char('w')));
+        assert_eq!(state.analytics_window, TimeWindow::D30);
+        handle_tui_key(&mut state, press(KeyCode::Char('p')));
+        assert_eq!(state.analytics_profile_filter.as_deref(), Some("work"));
+
+        // r returns RefreshQuota (NOT RefreshAnalytics)
+        assert!(matches!(
+            handle_tui_key(&mut state, press(KeyCode::Char('r'))),
+            KeyAction::RefreshQuota
+        ));
+    }
+
+    #[test]
+    fn test_refresh_reset_caches_if_stale_updates_on_minute_rollover() {
+        let now = 1_700_000_000.0;
+        let mut state = DashboardState::new(sample_profiles(), AppConfig::default(), Vec::new());
+        state.update_reset_events_at(
+            vec![make_reset(
+                "e1",
+                ResetKind::Early,
+                "work",
+                "Work",
+                "Gemini 4 Argon",
+                "a-wk",
+                "weekly",
+                0.2,
+                1.0,
+                Some(now + 86_400.0),
+                Some(now + 7.0 * 86_400.0),
+                now - 120.0,
+                now,
+            )],
+            now,
+        );
+        assert_eq!(state.cached_early_24h_count, 1);
+        assert!(!state.refresh_reset_caches_if_stale(now + 10.0));
+        assert!(state.refresh_reset_caches_if_stale(now + 61.0));
+        assert_eq!(state.cached_early_24h_count, 1);
+        // After 24h+, 24h badge drops to 0 while 48h inline cue remains.
+        assert!(state.refresh_reset_caches_if_stale(now + 86_460.0));
+        assert_eq!(state.cached_early_24h_count, 0);
+        assert_eq!(state.cached_bucket_resets_48h.len(), 1);
+        // After 48h+, 48h inline cue drops too.
+        assert!(state.refresh_reset_caches_if_stale(now + 2.0 * 86_400.0 + 60.0));
+        assert!(state.cached_bucket_resets_48h.is_empty());
+    }
 }
