@@ -35,10 +35,11 @@ fi
 mkdir -p "${BIN_DIR}"
 chmod 700 "${BIN_DIR}" 2>/dev/null || true
 
-rm -f "${BIN_DIR}/agy-top" "${BIN_DIR}/agy-quota"
+rm -f "${BIN_DIR}/agy-top" "${BIN_DIR}/agy-quota" "${BIN_DIR}/agytop"
 install -m 700 "${PROJECT_DIR}/target/release/agy-top" "${BIN_DIR}/agy-top"
 ln -sf "${BIN_DIR}/agy-top" "${BIN_DIR}/agy-quota"
+ln -sf "${BIN_DIR}/agy-top" "${BIN_DIR}/agytop"
 
 echo "[OK] Installed native Rust binary successfully!"
-echo "   - Run 'agy-top' for the interactive Live TUI Dashboard"
-echo "   - Run 'agy-top -s' for an instant 24-bit color terminal snapshot"
+echo "   - Run 'agy-top' (or 'agytop') for the interactive Live TUI Dashboard"
+echo "   - Run 'agy-top -s' (or 'agytop -s') for an instant 24-bit color terminal snapshot"
